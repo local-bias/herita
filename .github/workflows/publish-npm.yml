@@ -35,7 +35,28 @@ jobs:
         with:
           node-version: "24"
           cache: "pnpm"
-          registry-url: "https://registry.npmjs.org"
+
+      - name: Verify npm CLI version and OIDC environment
+        run: |
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            if (process.env.NODE_AUTH_TOKEN) {
+              console.error("NODE_AUTH_TOKEN must be unset for npm Trusted Publishing (OIDC)");
+              process.exit(1);
+            }
+            const ver = execFileSync("npm", ["--version"], { encoding: "utf8" }).trim();
+            const match = /^(\d+)\.(\d+)\.(\d+)/.exec(ver);
+            if (!match) {
+              console.error("Unexpected npm version format:", ver);
+              process.exit(1);
+            }
+            const [, maj, min, pat] = match.map(Number);
+            console.log("npm version:", ver);
+            if (maj < 11 || (maj === 11 && min < 5) || (maj === 11 && min === 5 && pat < 1)) {
+              console.error("npm >= 11.5.1 is required for Trusted Publishing (OIDC)");
+              process.exit(1);
+            }
+          '
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -58,5 +79,4 @@ jobs:
           title: "chore: リリースバージョンの更新"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           NPM_CONFIG_PROVENANCE: true
