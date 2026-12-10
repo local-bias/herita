@@ -372,31 +372,62 @@ export const convertKintoneViewsToNormalized = (
     const viewsObj = isRecordObject(viewsRaw.views) ? viewsRaw.views : viewsRaw;
     for (const [key, rawView] of Object.entries(viewsObj)) {
       if (!isRecordObject(rawView)) continue;
-      if (rawView.type !== 'LIST' || !Array.isArray(rawView.fields)) continue;
-      const fields = rawView.fields.filter(
-        (code): code is string => typeof code === 'string' && validCodes.has(code)
-      );
-      if (fields.length === 0) continue;
+      if (rawView.type !== 'LIST' && rawView.type !== 'CALENDAR') continue;
+
       const index = Number.isFinite(Number(rawView.index)) ? Number(rawView.index) : 999;
+      const id =
+        typeof rawView.id === 'string' && rawView.id.length > 0
+          ? rawView.id
+          : key || `view-${collected.length}`;
+      const name = typeof rawView.name === 'string' && rawView.name.length > 0 ? rawView.name : key;
       const sort =
         typeof rawView.sort === 'string' ? parseKintoneSortToRelationSort(rawView.sort) : undefined;
       const parsedFilter =
         typeof rawView.filterCond === 'string'
           ? parseKintoneFilterToRelationFilter(rawView.filterCond)
           : undefined;
+      const common = {
+        id,
+        name,
+        ...(parsedFilter?.filter ? { filter: parsedFilter.filter } : {}),
+        ...(parsedFilter?.sourceFilter ? { sourceFilter: parsedFilter.sourceFilter } : {}),
+        ...(sort && sort.length > 0 ? { sort } : {}),
+      };
+
+      if (rawView.type === 'LIST') {
+        if (!Array.isArray(rawView.fields)) continue;
+        const fields = rawView.fields.filter(
+          (code): code is string => typeof code === 'string' && validCodes.has(code)
+        );
+        if (fields.length === 0) continue;
+        collected.push({
+          index,
+          view: {
+            ...common,
+            kind: 'list',
+            fields,
+          },
+        });
+        continue;
+      }
+
+      // CALENDAR ビュー: 日付軸フィールド（date）が有効なスキーマフィールドである場合のみ変換する
+      const dateFieldCode =
+        typeof rawView.date === 'string' && validCodes.has(rawView.date) ? rawView.date : null;
+      if (!dateFieldCode) continue;
+      const titleFieldCode =
+        typeof rawView.title === 'string' && validCodes.has(rawView.title) ? rawView.title : null;
+      const fields =
+        titleFieldCode && titleFieldCode !== dateFieldCode
+          ? [titleFieldCode, dateFieldCode]
+          : [dateFieldCode];
       collected.push({
         index,
         view: {
-          id:
-            typeof rawView.id === 'string' && rawView.id.length > 0
-              ? rawView.id
-              : key || `view-${collected.length}`,
-          name: typeof rawView.name === 'string' && rawView.name.length > 0 ? rawView.name : key,
-          kind: 'list',
+          ...common,
+          kind: 'calendar',
+          dateFieldCode,
           fields,
-          ...(parsedFilter?.filter ? { filter: parsedFilter.filter } : {}),
-          ...(parsedFilter?.sourceFilter ? { sourceFilter: parsedFilter.sourceFilter } : {}),
-          ...(sort && sort.length > 0 ? { sort } : {}),
         },
       });
     }

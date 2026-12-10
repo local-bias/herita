@@ -5,6 +5,7 @@ import {
   ATTACHMENT_SHARD_THRESHOLD,
   type CanonicalFileRef,
   type NormalizedField,
+  NormalizedViewsFileSchema,
 } from '@herita/archive-format';
 import { describe, expect, it } from 'vitest';
 import {
@@ -874,15 +875,106 @@ describe('kintone adapter mapping to the generic format', () => {
             filterCond: 'assignee in (LOGINUSER())',
             index: '0',
           },
+          schedule: {
+            id: '11',
+            name: '期日カレンダー',
+            type: 'CALENDAR',
+            date: 'due_date',
+            title: 'title',
+            filterCond: 'status = "進行中"',
+            sort: 'due_date asc',
+            index: '1',
+          },
+          sameFieldCal: {
+            id: '12',
+            name: '日付のみカレンダー',
+            type: 'CALENDAR',
+            date: 'due_date',
+            title: 'due_date',
+            index: '2',
+          },
+          noTitleCal: {
+            id: '14',
+            name: 'タイトル不正フォールバック',
+            type: 'CALENDAR',
+            date: 'due_date',
+            title: 'nonexistent_title',
+            index: '3',
+          },
+          brokenCal: {
+            id: '13',
+            name: '存在しない日付フィールド',
+            type: 'CALENDAR',
+            date: 'missing_date',
+            title: 'title',
+            index: '4',
+          },
         },
       },
-      [{ code: 'title', label: '件名', type: 'text' }]
+      [
+        { code: 'title', label: '件名', type: 'text' },
+        { code: 'due_date', label: '期日', type: 'date' },
+        { code: 'status', label: '状態', type: 'single_select' },
+      ]
     );
+    expect(NormalizedViewsFileSchema.parse(views)).toEqual(views);
+    expect(views.views).toHaveLength(4);
+    expect(views.views[0]?.isDefault).toBe(true);
     expect(views.views[0]?.filter).toBeUndefined();
     expect(views.views[0]?.sourceFilter).toMatchObject({
       dialect: 'kintone',
       expression: 'assignee in (LOGINUSER())',
       evaluable: false,
+    });
+    expect(views.views[1]).toEqual({
+      id: '11',
+      name: '期日カレンダー',
+      kind: 'calendar',
+      dateFieldCode: 'due_date',
+      fields: ['title', 'due_date'],
+      filter: { op: 'eq', fieldCode: 'status', value: '進行中' },
+      sourceFilter: {
+        dialect: 'kintone',
+        expression: 'status = "進行中"',
+        evaluable: true,
+      },
+      sort: [{ fieldCode: 'due_date', direction: 'asc' }],
+    });
+    expect(views.views[2]).toEqual({
+      id: '12',
+      name: '日付のみカレンダー',
+      kind: 'calendar',
+      dateFieldCode: 'due_date',
+      fields: ['due_date'],
+    });
+    expect(views.views[3]).toEqual({
+      id: '14',
+      name: 'タイトル不正フォールバック',
+      kind: 'calendar',
+      dateFieldCode: 'due_date',
+      fields: ['due_date'],
+    });
+
+    const calFirstViews = convertKintoneViewsToNormalized(
+      'c001',
+      {
+        views: {
+          cal: { id: 'c1', name: '既定カレンダー', type: 'CALENDAR', date: 'due_date', index: '0' },
+          list: { id: 'l1', name: '一覧', type: 'LIST', fields: ['title'], index: '1' },
+        },
+      },
+      [
+        { code: 'title', label: '件名', type: 'text' },
+        { code: 'due_date', label: '期日', type: 'date' },
+      ]
+    );
+    expect(NormalizedViewsFileSchema.parse(calFirstViews)).toEqual(calFirstViews);
+    expect(calFirstViews.views[0]).toMatchObject({
+      id: 'c1',
+      kind: 'calendar',
+      dateFieldCode: 'due_date',
+      fields: ['due_date'],
+      isDefault: true,
     });
   });
 });
