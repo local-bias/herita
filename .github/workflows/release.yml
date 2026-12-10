@@ -1,0 +1,105 @@
+name: Release Artifacts
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build & Verify Release Artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build packages and run quality checks
+        run: |
+          pnpm run build:packages
+          pnpm lint
+          pnpm check-types
+          pnpm test
+
+      - name: Build offline & Web/PWA viewer bundles
+        run: |
+          pnpm run build:viewer
+          pnpm verify:build
+
+      - name: Prepare release bundle & checksums
+        run: |
+          mkdir -p release-assets
+          cp apps/archive-viewer/dist-offline/herita-viewer.html release-assets/herita-viewer.html
+          cp THIRD_PARTY_LICENSES.md release-assets/THIRD_PARTY_LICENSES.md
+          pnpm cli sample --out release-assets/herita-sample-demo.zip
+          pnpm cli verify release-assets/herita-sample-demo.zip
+          (cd release-assets && sha256sum herita-viewer.html herita-sample-demo.zip THIRD_PARTY_LICENSES.md > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: herita-release-assets
+          path: release-assets/
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: herita-release-assets
+          path: release-assets
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
+              release-assets/herita-viewer.html \
+              release-assets/herita-sample-demo.zip \
+              release-assets/THIRD_PARTY_LICENSES.md \
+              release-assets/SHA256SUMS.txt \
+              --clobber
+          else
+            RELEASE_FLAGS=(--title "$RELEASE_TAG" --verify-tag --generate-notes)
+            if [[ "$RELEASE_TAG" == *-* ]]; then
+              RELEASE_FLAGS+=(--prerelease)
+            fi
+            gh release create "$RELEASE_TAG" \
+              release-assets/herita-viewer.html \
+              release-assets/herita-sample-demo.zip \
+              release-assets/THIRD_PARTY_LICENSES.md \
+              release-assets/SHA256SUMS.txt \
+              "${RELEASE_FLAGS[@]}"
+          fi

@@ -1,0 +1,27 @@
+{
+  "name": "@herita/test-fixtures",
+  "version": "1.1.0",
+  "private": true,
+  "description": "Synthetic archives, demo fixtures, and acceptance test cases for Herita.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./sample": {
+      "types": "./src/sample-archive.ts",
+      "default": "./src/sample-archive.ts"
+    }
+  },
+  "scripts": {
+    "check-types": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@herita/archive-core": "workspace:*",
+    "@herita/archive-format": "workspace:*",
+    "@herita/relation-engine": "workspace:*"
+  }
+}

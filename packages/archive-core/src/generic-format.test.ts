@@ -1,0 +1,1358 @@
+import {
+  ARCHIVE_FORMAT_ID,
+  ARCHIVE_FORMAT_VERSION,
+  type ArchiveRelation,
+  ATTACHMENT_SHARD_THRESHOLD,
+  type CanonicalFileRef,
+  type NormalizedField,
+} from '@herita/archive-format';
+import { describe, expect, it } from 'vitest';
+import {
+  type ArchiveCollectionBuildInput,
+  buildArchiveBundle,
+  convertKintoneCommentsToCanonical,
+  convertKintoneFormFieldsToNormalized,
+  convertKintoneRecordToCanonical,
+  convertKintoneViewsToNormalized,
+  DirectoryHandleArchiveSource,
+  encodeUtf8,
+  exportRecordsToCsv,
+  exportRecordsToJson,
+  MemoryArchiveSource,
+  mapKintoneFieldType,
+  migrateArchive,
+  openArchive,
+  verifyArchiveSource,
+  ZipArchiveSource,
+} from './index.ts';
+
+const FIELDS: NormalizedField[] = [
+  { code: '$id', label: 'ID', type: 'record_id' },
+  { code: 'doc_no', label: '文書番号', type: 'autonumber' },
+  { code: 'title', label: '件名', type: 'text' },
+  // 主キーではなく、たまたま `_id` という名前の業務フィールド
+  { code: '_id', label: '外部ID', type: 'text' },
+  { code: 'price', label: '価格', type: 'currency', currencyCode: 'JPY' },
+  { code: 'rate', label: '達成率', type: 'percent' },
+  { code: 'mail', label: 'メール', type: 'email' },
+  { code: 'happened_at', label: '発生日時', type: 'datetime' },
+];
+
+const PAYLOADS = new Map<string, Uint8Array>([
+  ['f-field', encodeUtf8('field-attachment')],
+  ['f-record', encodeUtf8('record-attachment')],
+  ['f-comment', encodeUtf8('comment-attachment')],
+]);
+
+const baseCollection = (
+  overrides: Partial<ArchiveCollectionBuildInput> = {}
+): ArchiveCollectionBuildInput => ({
+  archiveCollectionId: 'c001',
+  sourceCollectionId: 'docs',
+  name: '文書',
+  isRoot: true,
+  accessScope: 'full',
+  includeAttachments: true,
+  sourceQuery: { dialect: 'notion.filter', expression: '{"property":"Status","equals":"Done"}' },
+  normalizedSchema: {
+    formatVersion: ARCHIVE_FORMAT_VERSION,
+    archiveCollectionId: 'c001',
+    sourceSystem: 'generic',
+    sourceCollectionId: 'docs',
+    namespace: null,
+    name: '文書',
+    revision: '1',
+    titleFieldCode: 'title',
+    displayKeyFieldCode: 'doc_no',
+    fields: [...FIELDS, { code: 'files', label: '添付', type: 'file' }],
+  },
+  records: [
+    {
+      recordId: '1',
+      fields: {
+        $id: '1',
+        doc_no: 'DOC-0001',
+        title: '議事録',
+        _id: 'zzz',
+        price: '10000',
+        rate: 50,
+        mail: 'a@example.com',
+        happened_at: '2026-01-01T09:00:00+09:00',
+        files: [{ sourceFileId: 'f-field', name: 'field.txt', mimeType: 'text/plain' }],
+      },
+      body: { format: 'markdown', content: '# 本文見出し\n\nプロジェクト振り返り本文' },
+      attachments: [{ sourceFileId: 'f-record', name: 'record.txt', mimeType: 'text/plain' }],
+      comments: [
+        {
+          commentId: 'cm1',
+          author: { id: 'u1', name: '佐藤' },
+          createdAt: '2026-01-02T00:00:00Z',
+          body: { format: 'text', content: 'コメント固有キーワード' },
+          attachments: [{ sourceFileId: 'f-comment', name: 'comment.txt', mimeType: 'text/plain' }],
+        },
+        {
+          commentId: 'cm2',
+          parentCommentId: 'cm1',
+          author: { id: 'u2', name: '鈴木' },
+          createdAt: '2026-01-03T00:00:00Z',
+          body: { format: 'text', content: '返信です' },
+        },
+      ],
+      history: [
+        {
+          eventId: 'h1',
+          occurredAt: '2026-01-01T00:00:00Z',
+          kind: 'updated',
+          changes: [{ fieldCode: 'price', before: '9000', after: '10000' }],
+        },
+        // 未知の履歴種別もそのまま保持する
+        { eventId: 'h2', occurredAt: '2026-01-04T00:00:00Z', kind: 'archived_by_bot' },
+      ],
+    },
+    {
+      recordId: '2',
+      fields: {
+        $id: '2',
+        doc_no: 'DOC-0002',
+        title: '仕様書',
+        _id: 'aaa',
+        price: '900',
+        rate: 120,
+        // UTC では record 1 より後（record 1 は 2026-01-01T00:00Z）
+        happened_at: '2026-01-01T00:30:00Z',
+      },
+    },
+    {
+      recordId: '10',
+      fields: {
+        $id: '10',
+        doc_no: 'DOC-0010',
+        title: '日時不正',
+        _id: 'mmm',
+        price: '50.5',
+        rate: 0,
+        happened_at: '2026/01/01 10:00',
+      },
+    },
+  ],
+  downloadAttachment: async (ref) => {
+    const bytes = ref.sourceFileId ? PAYLOADS.get(ref.sourceFileId) : undefined;
+    if (!bytes) throw new Error(`missing payload ${ref.sourceFileId}`);
+    return bytes;
+  },
+  ...overrides,
+});
+
+const build = (collection: ArchiveCollectionBuildInput, relations: unknown[] = []) =>
+  buildArchiveBundle({
+    archiveId: 'arc-generic-001',
+    createdAt: '2026-12-08T01:00:00.000Z',
+    timezone: 'Asia/Tokyo',
+    generator: { name: 'herita-test', version: '1.0.0' },
+    source: {
+      system: 'generic',
+      sourceSystemId: 'generic.example',
+      origin: 'https://generic.example',
+      namespace: null,
+      executedBy: { id: 'tester', name: 'テスト', code: 'tester' },
+    },
+    rootArchiveCollectionId: 'c001',
+    // 書き込み検証のため、型上は許されない値も意図的に渡す
+    relations: relations as unknown as ArchiveRelation[],
+    collections: [collection],
+  });
+
+describe('generic archive format (body / comments / history / owners / new types)', () => {
+  it('round-trips body, comments, history, attachment owners, sourceQuery and new types', async () => {
+    const built = await build(baseCollection());
+    const archive = await openArchive(await ZipArchiveSource.fromBytes(built.zipBytes, 'g.zip'));
+    try {
+      expect(archive.startupVerification.status).toBe('valid');
+      expect(archive.manifest.format).toBe(ARCHIVE_FORMAT_ID);
+      const col = archive.getCollection('c001')!;
+      expect(col.schema.sourceSystemId).toBe('generic.example');
+
+      // fields_json 内の FileRef に attachmentId が自動紐付けされる
+      const fieldFiles = col.reader.getRecordById('1')!.fields.files as CanonicalFileRef[];
+      expect(fieldFiles[0]?.attachmentId).toBe('att000001');
+
+      // 取得条件は方言付きでマニフェストに残る
+      expect(col.manifest.sourceQuery).toEqual({
+        dialect: 'notion.filter',
+        expression: '{"property":"Status","equals":"Done"}',
+      });
+      // 不正な日時は件数付きで警告される
+      expect(col.manifest.warnings.some((w) => w.includes('日時値 1 件'))).toBe(true);
+
+      const rec1 = col.reader.getRecordById('1')!;
+      expect(rec1.body).toEqual({
+        format: 'markdown',
+        content: '# 本文見出し\n\nプロジェクト振り返り本文',
+      });
+      expect(col.reader.getRecordById('2')!.body).toBeNull();
+
+      const comments = col.reader.getCommentsForRecord('1');
+      expect(comments.map((c) => [c.commentId, c.parentCommentId, c.authorName])).toEqual([
+        ['cm1', null, '佐藤'],
+        ['cm2', 'cm1', '鈴木'],
+      ]);
+      const history = col.reader.getHistoryForRecord('1');
+      expect(history.map((h) => h.kind)).toEqual(['updated', 'archived_by_bot']);
+      expect(history[0]?.changes).toEqual([{ fieldCode: 'price', before: '9000', after: '10000' }]);
+
+      const owners = col.reader
+        .getAttachmentsForRecord('1')
+        .map((a) => [a.originalName, a.ownerKind, a.ownerId, a.fieldCode, a.status])
+        .sort();
+      expect(owners).toEqual([
+        ['comment.txt', 'comment', 'cm1', null, 'saved'],
+        ['field.txt', 'field', null, 'files', 'saved'],
+        ['record.txt', 'record', null, null, 'saved'],
+      ]);
+      const recordAtt = col.reader
+        .getAttachmentsForRecord('1')
+        .find((a) => a.ownerKind === 'record')!;
+      const read = await archive.readAttachment('c001', recordAtt);
+      expect(new TextDecoder().decode(read.bytes)).toBe('record-attachment');
+
+      // 本文・コメントも全文検索の対象
+      expect(
+        col.reader.queryRecords({ search: '振り返り本文' }).records.map((r) => r.recordId)
+      ).toEqual(['1']);
+      expect(
+        col.reader.queryRecords({ search: '固有キーワード' }).records.map((r) => r.recordId)
+      ).toEqual(['1']);
+
+      // currency / percent は数値としてソート・比較される
+      const byPrice = col.reader.queryRecords({
+        sort: { fieldCode: 'price', direction: 'asc', fieldType: 'currency' },
+      });
+      expect(byPrice.records.map((r) => r.recordId)).toEqual(['10', '2', '1']);
+      const highRate = col.reader.queryRecords({
+        filters: [{ fieldCode: 'rate', fieldType: 'percent', operator: 'gte', value: '50' }],
+      });
+      expect(highRate.records.map((r) => r.recordId).sort()).toEqual(['1', '2']);
+
+      // 日時はオフセットを UTC に正規化して比較され、不正値はソート末尾に回る
+      const byTime = col.reader.queryRecords({
+        sort: { fieldCode: 'happened_at', direction: 'asc', fieldType: 'datetime' },
+      });
+      expect(byTime.records.map((r) => r.recordId)).toEqual(['1', '2', '10']);
+      // 等値比較も UTC 正規化後の値で行う（record 1 の原文は 09:00+09:00）
+      const atUtc = col.reader.queryRecords({
+        filters: [
+          {
+            fieldCode: 'happened_at',
+            fieldType: 'datetime',
+            operator: 'eq',
+            value: '2026-01-01T00:00:00Z',
+          },
+        ],
+      });
+      expect(atUtc.records.map((r) => r.recordId)).toEqual(['1']);
+      const notAtUtc = col.reader.queryRecords({
+        filters: [
+          {
+            fieldCode: 'happened_at',
+            fieldType: 'datetime',
+            operator: 'neq',
+            value: '2026-01-01T09:00:00+09:00',
+          },
+        ],
+      });
+      expect(notAtUtc.records.map((r) => r.recordId).sort()).toEqual(['10', '2']);
+      // 数値として解釈できない採番値は文字列順で並ぶ
+      const byDocNo = col.reader.queryRecords({
+        sort: { fieldCode: 'doc_no', direction: 'desc', fieldType: 'autonumber' },
+      });
+      expect(byDocNo.records.map((r) => r.recordId)).toEqual(['10', '2', '1']);
+      // 値そのものは原文のまま保持
+      expect(col.reader.getRecordById('10')!.fields.happened_at).toBe('2026/01/01 10:00');
+
+      // `_id` という名前のテキストフィールドは主キー扱いされない
+      const byUnderscoreId = col.reader.queryRecords({
+        sort: { fieldCode: '_id', direction: 'asc', fieldType: 'text' },
+      });
+      expect(byUnderscoreId.records.map((r) => r.recordId)).toEqual(['2', '10', '1']);
+      expect(col.reader.findRecordIdsByFieldValue('_id', 'zzz')).toEqual(['1']);
+      expect(col.reader.findRecordIdsByRecordId('10')).toEqual(['10']);
+      expect(col.schema.titleFieldCode).toBe('title');
+      expect(col.schema.displayKeyFieldCode).toBe('doc_no');
+    } finally {
+      archive.close();
+    }
+  });
+
+  it('rejects unknown field types and unknown relation kinds on write (writer obligation)', async () => {
+    const unknownType = baseCollection();
+    await expect(
+      build({
+        ...unknownType,
+        normalizedSchema: {
+          ...unknownType.normalizedSchema,
+          fields: [...FIELDS, { code: 'x', label: 'X', type: 'hologram' }],
+        },
+      })
+    ).rejects.toThrow(/hologram/);
+
+    // record_id 型フィールドの値は主キーと一致しなければならない
+    const mismatched = baseCollection();
+    await expect(
+      build({
+        ...mismatched,
+        records: [
+          { ...mismatched.records[0]!, fields: { ...mismatched.records[0]!.fields, $id: '999' } },
+        ],
+      })
+    ).rejects.toThrow(/differs from the primary key/);
+
+    await expect(
+      build(baseCollection(), [
+        {
+          id: 'r1',
+          type: 'teleport',
+          cardinality: 'one',
+          source: { archiveCollectionId: 'c001', fieldCode: 'title' },
+          targets: [
+            {
+              sourceSystemId: 'generic.example',
+              sourceCollectionId: 'docs',
+              archiveCollectionId: 'c001',
+              status: 'included',
+              key: { kind: 'record_id' },
+            },
+          ],
+        },
+      ])
+    ).rejects.toThrow(/teleport/);
+
+    // 既知種別と構造が異なる未知種別も、読み取り用スキーマで黙って除外されず拒否される
+    await expect(
+      build(baseCollection(), [{ id: 'r2', type: 'rollup', aggregate: { fn: 'sum' } }])
+    ).rejects.toThrow(/rollup/);
+
+    // アーカイブに含まれないコレクションを指すリレーションは拒否される
+    await expect(
+      build(baseCollection(), [
+        {
+          id: 'r3',
+          type: 'reference',
+          source: { archiveCollectionId: 'c001', fieldCode: 'title' },
+          targets: [
+            {
+              sourceSystemId: 'generic.example',
+              sourceCollectionId: 'other',
+              archiveCollectionId: 'c404',
+              status: 'included',
+              key: { kind: 'record_id' },
+            },
+          ],
+        },
+      ])
+    ).rejects.toThrow(/c404/);
+
+    // views.json に未知フィルター演算子や未知 view kind を渡した場合はパース後に拒否される
+    await expect(
+      build({
+        ...baseCollection(),
+        views: {
+          formatVersion: ARCHIVE_FORMAT_VERSION,
+          archiveCollectionId: 'c001',
+          views: [
+            {
+              id: 'v1',
+              name: '不正フィルター',
+              kind: 'list',
+              fields: ['title'],
+              filter: { op: 'regex', fieldCode: 'title', value: '.*' } as never,
+            },
+          ],
+        },
+      })
+    ).rejects.toThrow(/regex/);
+
+    await expect(
+      build({
+        ...baseCollection(),
+        views: {
+          formatVersion: ARCHIVE_FORMAT_VERSION,
+          archiveCollectionId: 'c001',
+          views: [{ id: 'v2', name: '未知ビュー', kind: 'kanban', fields: ['title'] }],
+        },
+      })
+    ).rejects.toThrow(/kanban/);
+  });
+
+  it('compares non-numeric primary keys as strings and limits numeric ranges to all-digit keys', async () => {
+    const base = baseCollection();
+    const built = await build({
+      ...base,
+      includeAttachments: false,
+      records: ['12', '3', '1f3a9c00-uuid'].map((recordId) => ({
+        recordId,
+        fields: { $id: recordId, title: `t-${recordId}` },
+      })),
+    });
+    const archive = await openArchive(await ZipArchiveSource.fromBytes(built.zipBytes, 'pk.zip'));
+    try {
+      const col = archive.getCollection('c001')!;
+      const ranged = col.reader.queryRecords({
+        filters: [{ fieldCode: '$id', fieldType: 'record_id', operator: 'gt', value: '2' }],
+      });
+      // UUID の先頭数字（1）を CAST で読んで一致させない
+      expect(ranged.records.map((r) => r.recordId).sort()).toEqual(['12', '3']);
+      const sorted = col.reader.queryRecords({
+        sort: { fieldCode: '$id', direction: 'asc', fieldType: 'record_id' },
+      });
+      expect(sorted.records.map((r) => r.recordId)).toEqual(['3', '12', '1f3a9c00-uuid']);
+    } finally {
+      archive.close();
+    }
+  });
+
+  it('supports multi-currency objects, normalized comment/history timestamps, and entity email search', async () => {
+    const base = baseCollection();
+    const built = await build({
+      ...base,
+      includeAttachments: false,
+      normalizedSchema: {
+        ...base.normalizedSchema,
+        fields: [...base.normalizedSchema.fields, { code: 'owner', label: '担当', type: 'user' }],
+      },
+      records: [
+        {
+          recordId: '1',
+          fields: {
+            $id: '1',
+            title: '海外案件',
+            price: { amount: '250.50', currency: 'USD' },
+            owner: { id: 'u1', name: 'Alice', email: 'alice@global.example', kind: 'user' },
+          },
+          comments: [
+            {
+              commentId: 'c-late',
+              createdAt: '2026-01-01T10:30:00+09:00', // 01:30Z
+              body: { format: 'text', content: '後' },
+            },
+            {
+              commentId: 'c-early',
+              createdAt: '2026-01-01T01:00:00Z', // 01:00Z
+              body: { format: 'text', content: '先' },
+            },
+          ],
+          history: [
+            { eventId: 'h-late', occurredAt: '2026-01-01T12:00:00+09:00', kind: 'updated' },
+            { eventId: 'h-early', occurredAt: '2026-01-01T02:00:00Z', kind: 'created' },
+          ],
+        },
+        {
+          recordId: '2',
+          fields: {
+            $id: '2',
+            title: '国内案件',
+            price: { amount: '100', currency: 'JPY' },
+          },
+        },
+      ],
+    });
+    const archive = await openArchive(await ZipArchiveSource.fromBytes(built.zipBytes, 'mc.zip'));
+    try {
+      const col = archive.getCollection('c001')!;
+      const byPrice = col.reader.queryRecords({
+        sort: { fieldCode: 'price', direction: 'asc', fieldType: 'currency' },
+      });
+      expect(byPrice.records.map((r) => r.recordId)).toEqual(['2', '1']);
+      expect(
+        col.reader.queryRecords({ search: 'alice@global.example' }).records.map((r) => r.recordId)
+      ).toEqual(['1']);
+      // UTC 正規化されているため +09:00 と Z の混在でも時系列順に並ぶ
+      expect(col.reader.getCommentsForRecord('1').map((c) => c.commentId)).toEqual([
+        'c-early',
+        'c-late',
+      ]);
+      expect(col.reader.getHistoryForRecord('1').map((h) => h.eventId)).toEqual([
+        'h-early',
+        'h-late',
+      ]);
+      const csv = exportRecordsToCsv(byPrice.records, col.schema.fields, { includeBom: false });
+      expect(csv).toContain('250.50 USD');
+      expect(csv).toContain('100 JPY');
+    } finally {
+      archive.close();
+    }
+  });
+
+  it('preserves markdown rich_text angle brackets and handles mixed autonumber eq/neq filters', async () => {
+    const base = baseCollection();
+    const built = await build({
+      ...base,
+      includeAttachments: false,
+      normalizedSchema: {
+        ...base.normalizedSchema,
+        fields: [
+          { code: '$id', label: 'ID', type: 'record_id' },
+          { code: 'doc_no', label: '番号', type: 'autonumber' },
+          { code: 'notes', label: 'メモ', type: 'rich_text', format: 'markdown' },
+        ],
+      },
+      records: [
+        {
+          recordId: '1',
+          fields: {
+            $id: '1',
+            doc_no: '9007199254740993',
+            notes: '型は Array<string> で連絡先は <user@example.com>',
+          },
+        },
+        {
+          recordId: '2',
+          fields: { $id: '2', doc_no: '10', notes: '通常メモ' },
+        },
+        {
+          recordId: '3',
+          fields: { $id: '3', doc_no: 'DOC-2', notes: '英数字番号' },
+        },
+      ],
+    });
+    const archive = await openArchive(await ZipArchiveSource.fromBytes(built.zipBytes, 'md.zip'));
+    try {
+      const col = archive.getCollection('c001')!;
+      // markdown の <...> が HTML タグとして削られず検索可能
+      expect(
+        col.reader.queryRecords({ search: 'Array<string>' }).records.map((r) => r.recordId)
+      ).toEqual(['1']);
+      expect(
+        col.reader.queryRecords({ search: '<user@example.com>' }).records.map((r) => r.recordId)
+      ).toEqual(['1']);
+      // autonumber の数値・文字列ハイブリッド eq / neq
+      expect(
+        col.reader
+          .queryRecords({
+            filters: [
+              { fieldCode: 'doc_no', fieldType: 'autonumber', operator: 'eq', value: '10' },
+            ],
+          })
+          .records.map((r) => r.recordId)
+      ).toEqual(['2']);
+      expect(
+        col.reader
+          .queryRecords({
+            filters: [
+              { fieldCode: 'doc_no', fieldType: 'autonumber', operator: 'eq', value: 'DOC-2' },
+            ],
+          })
+          .records.map((r) => r.recordId)
+      ).toEqual(['3']);
+    } finally {
+      archive.close();
+    }
+  });
+
+  it('resolves currencyFieldCode in FTS search and CSV export (Salesforce / HubSpot style)', async () => {
+    const base = baseCollection();
+    const built = await build({
+      ...base,
+      includeAttachments: false,
+      normalizedSchema: {
+        ...base.normalizedSchema,
+        fields: [
+          { code: '$id', label: 'ID', type: 'record_id' },
+          { code: 'title', label: '商談名', type: 'text' },
+          { code: 'CurrencyIsoCode', label: '通貨', type: 'single_select' },
+          {
+            code: 'Amount',
+            label: '金額',
+            type: 'currency',
+            currencyCode: 'JPY',
+            currencyFieldCode: 'CurrencyIsoCode',
+          },
+          {
+            code: 'MultiAmount',
+            label: 'マルチ金額',
+            type: 'currency',
+            currencyCode: 'JPY',
+          },
+        ],
+      },
+      records: [
+        {
+          recordId: '1',
+          fields: { $id: '1', title: '米国案件', CurrencyIsoCode: ' USD ', Amount: '12500.50' },
+        },
+        {
+          recordId: '2',
+          fields: {
+            $id: '2',
+            title: '欧州案件',
+            CurrencyIsoCode: 'EUR',
+            Amount: 8000,
+            MultiAmount: { amount: '', currency: 'USD' },
+          },
+        },
+        {
+          recordId: '3',
+          fields: { $id: '3', title: '国内案件', CurrencyIsoCode: '   ', Amount: '5000' },
+        },
+      ],
+    });
+    const archive = await openArchive(await ZipArchiveSource.fromBytes(built.zipBytes, 'cfc.zip'));
+    try {
+      const col = archive.getCollection('c001')!;
+      expect(
+        col.reader.queryRecords({ search: '12500.50 USD' }).records.map((r) => r.recordId)
+      ).toEqual(['1']);
+      expect(
+        col.reader.queryRecords({ search: '8000 EUR' }).records.map((r) => r.recordId)
+      ).toEqual(['2']);
+      const csv = exportRecordsToCsv(col.reader.listAllRecords(), col.schema.fields, {
+        includeBom: false,
+      });
+      expect(csv).toContain('12500.50 USD');
+      expect(csv).toContain('8000 EUR');
+      // 参照先通貨が空白のみの場合は currencyCode へフォールバックする
+      expect(csv).toContain('5000 JPY');
+      // amount が空の CurrencyValue は通貨コード単体（"USD"）を出力しない
+      const row2 = csv.split('\r\n').find((line) => line.startsWith('2,')) ?? '';
+      expect(row2.endsWith(',')).toBe(true);
+    } finally {
+      archive.close();
+    }
+  });
+
+  it('extracts human-readable text from JSON body/comments (ADF/Blocks) without FTS key pollution', async () => {
+    const base = baseCollection();
+    const adfDoc = JSON.stringify({
+      type: 'doc',
+      version: 1,
+      content: [
+        {
+          type: 'panel',
+          attrs: {
+            panelType: 'info',
+            localId: 'adf-node-001',
+            created_time: '2026-01-01T00:00:00Z',
+          },
+          content: [
+            {
+              type: 'paragraph',
+              attrs: { align: 'left' },
+              content: [{ type: 'text', text: '本番リリース手順の確認' }],
+            },
+          ],
+        },
+      ],
+    });
+    const adfComment = JSON.stringify({
+      type: 'doc',
+      version: 1,
+      content: [{ type: 'bulletList', content: [{ type: 'text', text: '承認済みコメント' }] }],
+    });
+    const built = await build({
+      ...base,
+      includeAttachments: false,
+      normalizedSchema: {
+        ...base.normalizedSchema,
+        fields: [
+          { code: '$id', label: 'ID', type: 'record_id' },
+          { code: 'title', label: '件名', type: 'text' },
+        ],
+      },
+      records: [
+        {
+          recordId: '1',
+          fields: { $id: '1', title: 'イシュー1' },
+          body: { format: 'json', content: adfDoc },
+          comments: [
+            {
+              commentId: 'c1',
+              body: { format: 'json', content: adfComment },
+            },
+          ],
+        },
+      ],
+    });
+    const archive = await openArchive(await ZipArchiveSource.fromBytes(built.zipBytes, 'adf.zip'));
+    try {
+      const col = archive.getCollection('c001')!;
+      expect(
+        col.reader.queryRecords({ search: 'リリース手順' }).records.map((r) => r.recordId)
+      ).toEqual(['1']);
+      expect(
+        col.reader.queryRecords({ search: '承認済み' }).records.map((r) => r.recordId)
+      ).toEqual(['1']);
+      // JSON キー名や AST 構造タグ・メタデータ識別子は全文検索にヒットしない
+      expect(col.reader.queryRecords({ search: 'paragraph' }).records).toHaveLength(0);
+      expect(col.reader.queryRecords({ search: 'bulletList' }).records).toHaveLength(0);
+      expect(col.reader.queryRecords({ search: 'attrs' }).records).toHaveLength(0);
+      expect(col.reader.queryRecords({ search: 'adf-node-001' }).records).toHaveLength(0);
+      expect(col.reader.queryRecords({ search: 'info' }).records).toHaveLength(0);
+    } finally {
+      archive.close();
+    }
+  });
+
+  it('sorts and filters >19-digit numeric record_ids without 64-bit integer saturation', async () => {
+    const base = baseCollection();
+    const ids = [
+      '100000000000000000002',
+      '99999999999999999999',
+      '100000000000000000001',
+      '000000000000000000009',
+      'uuid-abc',
+    ];
+    const built = await build({
+      ...base,
+      includeAttachments: false,
+      normalizedSchema: {
+        ...base.normalizedSchema,
+        fields: [
+          { code: '$id', label: 'ID', type: 'record_id' },
+          { code: 'title', label: '件名', type: 'text' },
+        ],
+      },
+      records: ids.map((recordId) => ({ recordId, fields: { $id: recordId, title: recordId } })),
+    });
+    const archive = await openArchive(
+      await ZipArchiveSource.fromBytes(built.zipBytes, 'bigid.zip')
+    );
+    try {
+      const col = archive.getCollection('c001')!;
+      expect(col.reader.listAllRecords().map((r) => r.recordId)).toEqual([
+        '000000000000000000009',
+        '99999999999999999999',
+        '100000000000000000001',
+        '100000000000000000002',
+        'uuid-abc',
+      ]);
+      const gtBig = col.reader.queryRecords({
+        filters: [
+          {
+            fieldCode: '$id',
+            fieldType: 'record_id',
+            operator: 'gt',
+            value: '100000000000000000001',
+          },
+        ],
+      });
+      expect(gtBig.records.map((r) => r.recordId)).toEqual(['100000000000000000002']);
+
+      // 20桁超の小数・符号付き十進数リテラルも 53bit 丸めなしで厳密比較される
+      const gtBigDecimal = col.reader.queryRecords({
+        filters: [
+          {
+            fieldCode: '$id',
+            fieldType: 'record_id',
+            operator: 'gt',
+            value: '+100000000000000000001.5',
+          },
+        ],
+      });
+      expect(gtBigDecimal.records.map((r) => r.recordId)).toEqual(['100000000000000000002']);
+
+      // 16進表記（0x10）は十進数値として誤分類されず文字列比較へフォールバックする
+      const gtHex = col.reader.queryRecords({
+        filters: [{ fieldCode: '$id', fieldType: 'record_id', operator: 'gt', value: '0x10' }],
+      });
+      expect(gtHex.records.map((r) => r.recordId)).toContain('uuid-abc');
+
+      const ltDecimal = col.reader.queryRecords({
+        filters: [{ fieldCode: '$id', fieldType: 'record_id', operator: 'lt', value: '9.5' }],
+      });
+      expect(ltDecimal.records.map((r) => r.recordId)).toEqual(['000000000000000000009']);
+
+      const gtNegative = col.reader.queryRecords({
+        filters: [{ fieldCode: '$id', fieldType: 'record_id', operator: 'gt', value: '-1' }],
+      });
+      expect(gtNegative.records).toHaveLength(4);
+    } finally {
+      archive.close();
+    }
+  });
+
+  it('auto-shards attachments into bucket subdirectories at threshold and round-trips cleanly', async () => {
+    const base = baseCollection();
+    const count = ATTACHMENT_SHARD_THRESHOLD;
+    const files: CanonicalFileRef[] = Array.from({ length: count }, (_, idx) => ({
+      sourceFileId: `f-${idx}`,
+      name: `doc-${idx}.txt`,
+      mimeType: 'text/plain',
+    }));
+    const payload = encodeUtf8('x');
+    const built = await build({
+      ...base,
+      includeAttachments: true,
+      normalizedSchema: {
+        ...base.normalizedSchema,
+        fields: [
+          { code: '$id', label: 'ID', type: 'record_id' },
+          { code: 'files', label: '添付', type: 'file' },
+        ],
+      },
+      records: [{ recordId: '1', fields: { $id: '1', files } }],
+      downloadAttachment: async () => payload,
+    });
+    expect(built.entries.has('collections/c001/attachments/000/att000001_doc-0.txt')).toBe(true);
+    const archive = await openArchive(
+      await ZipArchiveSource.fromBytes(built.zipBytes, 'sharded.zip')
+    );
+    try {
+      expect(archive.startupVerification.status).toBe('valid');
+      const col = archive.getCollection('c001')!;
+      const atts = col.reader.getAttachmentsForRecord('1');
+      expect(atts).toHaveLength(count);
+      const firstRead = await archive.readAttachment('c001', atts[0]!);
+      expect(firstRead.verified).toBe(true);
+      expect(new TextDecoder().decode(firstRead.bytes)).toBe('x');
+    } finally {
+      archive.close();
+    }
+  });
+});
+
+describe('kintone adapter mapping to the generic format', () => {
+  it('maps LINK protocols, RECORD_NUMBER, CALC formats and computed flags', () => {
+    expect(mapKintoneFieldType('LINK', { protocol: 'MAIL' })).toBe('email');
+    expect(mapKintoneFieldType('LINK', { protocol: 'CALL' })).toBe('phone');
+    expect(mapKintoneFieldType('LINK', { protocol: 'WEB' })).toBe('link');
+    expect(mapKintoneFieldType('CALC', { format: 'DATETIME' })).toBe('datetime');
+    expect(mapKintoneFieldType('CALC', { format: 'HOUR_MINUTE' })).toBe('text');
+    expect(mapKintoneFieldType('CALC', {})).toBe('number');
+
+    const { fields, displayKeyFieldCode } = convertKintoneFormFieldsToNormalized({
+      properties: {
+        レコード番号: { type: 'RECORD_NUMBER', code: 'レコード番号', label: 'レコード番号' },
+        total: { type: 'CALC', code: 'total', label: '合計', format: 'NUMBER' },
+        mail: { type: 'LINK', code: 'mail', label: 'メール', protocol: 'MAIL' },
+        grp: { type: 'GROUP', code: 'grp', label: 'グループ' },
+      },
+    });
+    expect(displayKeyFieldCode).toBe('レコード番号');
+    expect(fields[0]).toMatchObject({ code: '$id', type: 'record_id' });
+    const byCode = new Map(fields.map((f) => [f.code, f]));
+    expect(byCode.get('レコード番号')?.type).toBe('autonumber');
+    expect(byCode.get('total')).toMatchObject({ type: 'number', computed: true });
+    expect(byCode.get('mail')?.type).toBe('email');
+    expect(byCode.has('grp')).toBe(false);
+  });
+
+  it('keeps $id as a record_id field value and converts comments', () => {
+    const rec = convertKintoneRecordToCanonical({
+      $id: { type: '__ID__', value: '42' },
+      title: { type: 'SINGLE_LINE_TEXT', value: 'x' },
+    });
+    expect(rec.recordId).toBe('42');
+    expect(rec.fields.$id).toBe('42');
+
+    const comments = convertKintoneCommentsToCanonical({
+      comments: [
+        {
+          id: '3',
+          text: 'よろしく',
+          createdAt: '2026-01-01T00:00:00Z',
+          creator: { code: 'sato', name: '佐藤' },
+          mentions: [{ code: 'suzuki', type: 'USER' }],
+        },
+        { text: 'ID なしは捨てる' },
+      ],
+    });
+    expect(comments).toHaveLength(1);
+    expect(comments[0]).toMatchObject({
+      commentId: '3',
+      body: { format: 'text', content: 'よろしく' },
+      mentions: [{ id: 'suzuki', code: 'suzuki', kind: 'user' }],
+    });
+
+    const views = convertKintoneViewsToNormalized(
+      'c001',
+      {
+        views: {
+          myTasks: {
+            id: '10',
+            name: '自分の担当',
+            type: 'LIST',
+            fields: ['title'],
+            filterCond: 'assignee in (LOGINUSER())',
+            index: '0',
+          },
+        },
+      },
+      [{ code: 'title', label: '件名', type: 'text' }]
+    );
+    expect(views.views[0]?.filter).toBeUndefined();
+    expect(views.views[0]?.sourceFilter).toMatchObject({
+      dialect: 'kintone',
+      expression: 'assignee in (LOGINUSER())',
+      evaluable: false,
+    });
+  });
+});
+
+describe('v1.1.0 format extensions (ranges, edge meta, body attachments, external links, dedup, signatures, entity json)', () => {
+  it('round-trips v1.1.0 features across SQLite, FTS, CSV/JSON export, migration, and signature verification', async () => {
+    const sharedBytes = encodeUtf8('shared-binary-content-for-dedup-test');
+    const inlineImgBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01]);
+
+    const built = await buildArchiveBundle({
+      archiveId: 'arc-v11-001',
+      createdAt: '2026-12-10T01:00:00.000Z',
+      timezone: 'Asia/Tokyo',
+      locale: 'ja-JP',
+      generator: { name: 'herita-v11-test', version: '1.1.0' },
+      source: {
+        system: 'multi-saas',
+        sourceSystemId: 'workspace.example',
+        origin: 'https://workspace.example',
+        namespace: 'org-1',
+        executedBy: {
+          id: 'u-admin',
+          name: '管理者',
+          code: 'admin',
+          email: 'admin@example.com',
+          kind: 'user',
+        },
+      },
+      rootArchiveCollectionId: 'c001',
+      relations: [],
+      collections: [
+        {
+          archiveCollectionId: 'c001',
+          sourceSystem: 'jira',
+          sourceCollectionId: 'PROJ',
+          namespace: 'workspace',
+          name: '課題・ドキュメント',
+          isRoot: true,
+          accessScope: 'full',
+          includeAttachments: true,
+          deduplicateAttachments: true,
+          normalizedSchema: {
+            formatVersion: ARCHIVE_FORMAT_VERSION,
+            archiveCollectionId: 'c001',
+            sourceSystem: 'jira',
+            sourceCollectionId: 'PROJ',
+            namespace: 'workspace',
+            name: '課題・ドキュメント',
+            revision: '1',
+            fields: [
+              { code: 'title', label: '件名', type: 'text' },
+              { code: 'sprint_dates', label: 'スプリント期間', type: 'date_range' },
+              { code: 'meeting_slot', label: '会議枠', type: 'datetime_range' },
+              { code: 'linked_issues', label: '関連課題', type: 'reference' },
+              { code: 'files', label: '添付', type: 'file' },
+            ],
+          },
+          views: {
+            formatVersion: ARCHIVE_FORMAT_VERSION,
+            archiveCollectionId: 'c001',
+            views: [
+              {
+                id: 'v-board',
+                name: 'ボード',
+                kind: 'board',
+                fields: ['title', 'sprint_dates'],
+                groupByFieldCode: 'title',
+              },
+            ],
+          },
+          records: [
+            {
+              recordId: 'ISSUE-1',
+              creator: {
+                id: 'u-alice',
+                name: 'アリス',
+                code: 'alice',
+                email: 'alice@example.com',
+                kind: 'user',
+              },
+              modifier: {
+                id: 'u-bot',
+                name: 'Automation Bot',
+                email: 'bot@example.com',
+                kind: 'bot',
+              },
+              fields: {
+                title: 'v1.1.0 仕様検証タスク',
+                sprint_dates: { start: '2026-04-01', end: '2026-04-14' },
+                meeting_slot: {
+                  start: '2026-04-02T09:00:00+09:00',
+                  end: '2026-04-02T10:30:00+09:00',
+                  timeZone: 'Asia/Tokyo',
+                },
+                linked_issues: [
+                  {
+                    key: 'ISSUE-2',
+                    label: '先行タスク',
+                    relationLabels: ['blocks', 'primary'],
+                    direction: 'outward',
+                    edgeMeta: { category: 'HUBSPOT_DEFINED', typeId: 279 },
+                  },
+                ],
+                files: [
+                  {
+                    sourceFileId: 'f-dup-1',
+                    name: 'spec-a.txt',
+                    mimeType: 'text/plain',
+                    sizeBytes: sharedBytes.byteLength,
+                  },
+                  {
+                    name: 'External Design Doc',
+                    mimeType: 'application/vnd.google-apps.document',
+                    sizeBytes: null,
+                    externalUrl: 'https://docs.google.com/document/d/abc123',
+                  },
+                ],
+              },
+              body: {
+                format: 'markdown',
+                content: '# 仕様概要\n\n![図解](herita-attachment://img_arch_01)',
+                attachments: [
+                  {
+                    attachmentId: 'img_arch_01',
+                    sourceFileId: 'f-inline-1',
+                    name: 'arch.png',
+                    mimeType: 'image/png',
+                    sizeBytes: inlineImgBytes.byteLength,
+                  },
+                ],
+              },
+              comments: [
+                {
+                  commentId: 'c-internal-1',
+                  author: {
+                    id: 'u-bob',
+                    name: 'ボブ',
+                    code: 'bob',
+                    email: 'bob@example.com',
+                    kind: 'user',
+                  },
+                  createdAt: '2026-04-02T02:00:00Z',
+                  body: { format: 'markdown', content: '社内確認メモです' },
+                  visibility: 'internal',
+                  visibilityDetail: 'Support Agents',
+                },
+              ],
+              history: [
+                {
+                  eventId: 'h-1',
+                  occurredAt: '2026-04-02T03:00:00Z',
+                  actor: {
+                    id: 'u-carol',
+                    name: 'キャロル',
+                    email: 'carol@example.com',
+                    kind: 'user',
+                  },
+                  kind: 'status_changed',
+                  summary: '進行中へ変更',
+                },
+              ],
+            },
+            {
+              recordId: 'ISSUE-2',
+              fields: {
+                title: '先行タスク',
+                sprint_dates: { start: '2026-03-15', end: '2026-03-31' },
+                meeting_slot: '2026-04-02',
+                linked_issues: [],
+                files: [
+                  {
+                    sourceFileId: 'f-dup-2',
+                    name: 'spec-b.txt',
+                    mimeType: 'text/plain',
+                    sizeBytes: sharedBytes.byteLength,
+                  },
+                ],
+              },
+            },
+          ],
+          downloadAttachment: async (ref) => {
+            if (ref.sourceFileId === 'f-inline-1') return inlineImgBytes;
+            if (ref.sourceFileId === 'f-dup-1' || ref.sourceFileId === 'f-dup-2') {
+              return sharedBytes;
+            }
+            throw new Error(`unexpected download call for ${ref.sourceFileId}`);
+          },
+        },
+      ],
+    });
+
+    // 外部リンクのみの添付を含んでも complete_for_scope を維持する
+    expect(built.manifest.collections[0]?.status).toBe('complete_for_scope');
+    expect(built.manifest.collections[0]?.sourceSystem).toBe('jira');
+    expect(built.manifest.collections[0]?.attachmentCount).toBe(4);
+    expect(built.manifest.collections[0]?.attachmentSavedCount).toBe(3);
+
+    // 同一 SHA-256 の添付は物理エントリが 1 本に重複排除される
+    const savedSpecEntries = [...built.entries.keys()].filter(
+      (k) => k.startsWith('collections/c001/attachments/') && k.endsWith('.txt')
+    );
+    expect(savedSpecEntries).toHaveLength(1);
+
+    // 外部署名ファイル（signatures/checksums.json.jws）を追加しても valid のままで、
+    // 規約外の signatures/evil.txt やサブディレクトリは unlistedPaths に計上される
+    const entriesWithSig: Record<string, Uint8Array> = {};
+    for (const [k, v] of built.entries.entries()) entriesWithSig[k] = v;
+    entriesWithSig['signatures/checksums.json.jws'] = encodeUtf8('eyJhbGciOiJFUzI1NiJ9.mock.sig');
+
+    const opened = await openArchive(new MemoryArchiveSource(entriesWithSig));
+    try {
+      expect(opened.startupVerification.status).toBe('valid');
+      expect(opened.startupVerification.unlistedPaths).toEqual([]);
+      expect(opened.startupVerification.signaturePaths).toEqual(['signatures/checksums.json.jws']);
+
+      const col = opened.getCollection('c001')!;
+      const rec1 = col.reader.getRecordById('ISSUE-1')!;
+      expect(rec1.creator?.email).toBe('alice@example.com');
+      expect(rec1.modifier?.kind).toBe('bot');
+      expect(rec1.body?.format).toBe('markdown');
+      expect(rec1.body?.content).toContain('herita-attachment://img_arch_01');
+
+      // 作成者 email・エッジラベルでの FTS 全文検索
+      expect(col.reader.queryRecords({ search: 'alice@example.com' }).total).toBe(1);
+      expect(col.reader.queryRecords({ search: 'blocks' }).total).toBe(1);
+      expect(col.reader.queryRecords({ search: 'bob@example.com' }).total).toBe(1);
+
+      // date_range / datetime_range のフィルタ検索（暦日と RFC 3339 の混在境界を含む）
+      const aprilMeetings = col.reader.queryRecords({
+        filters: [
+          {
+            fieldCode: 'meeting_slot',
+            fieldType: 'datetime_range',
+            operator: 'lte',
+            value: '2026-04-02',
+          },
+        ],
+      });
+      expect(aprilMeetings.total).toBe(2);
+      const aprilSprints = col.reader.queryRecords({
+        filters: [
+          {
+            fieldCode: 'sprint_dates',
+            fieldType: 'date_range',
+            operator: 'gte',
+            value: '2026-04-01',
+          },
+        ],
+      });
+      expect(aprilSprints.records.map((r) => r.recordId)).toEqual(['ISSUE-1']);
+
+      // body 添付の事前指定 ID・external 添付・dedup 添付の確認
+      const rec1Atts = col.reader.getAttachmentsForRecord('ISSUE-1');
+      const inlineAtt = rec1Atts.find((a) => a.attachmentId === 'img_arch_01');
+      expect(inlineAtt?.ownerKind).toBe('body');
+      expect(inlineAtt?.status).toBe('saved');
+
+      const extAtt = rec1Atts.find((a) => a.originalName === 'External Design Doc');
+      expect(extAtt?.status).toBe('external');
+      expect(extAtt?.externalUrl).toBe('https://docs.google.com/document/d/abc123');
+      expect(extAtt?.archivePath).toBeNull();
+
+      const dupAtt1 = rec1Atts.find((a) => a.sourceFileId === 'f-dup-1')!;
+      const dupAtt2 = col.reader
+        .getAttachmentsForRecord('ISSUE-2')
+        .find((a) => a.sourceFileId === 'f-dup-2')!;
+      expect(dupAtt1.archivePath).toBe(dupAtt2.archivePath);
+
+      // コメント visibility / author / 履歴 actor の復元
+      const comments = col.reader.getCommentsForRecord('ISSUE-1');
+      expect(comments[0]?.visibility).toBe('internal');
+      expect(comments[0]?.visibilityDetail).toBe('Support Agents');
+      expect(comments[0]?.author?.email).toBe('bob@example.com');
+
+      const history = col.reader.getHistoryForRecord('ISSUE-1');
+      expect(history[0]?.actor?.email).toBe('carol@example.com');
+
+      // CSV / JSON 再エクスポートにレンジ・エッジラベル・作成者エンティティが反映される
+      const allRecs = col.reader.listAllRecords();
+      const csv = exportRecordsToCsv(allRecs, col.schema.fields);
+      expect(csv).toContain('2026-04-01 ~ 2026-04-14');
+      expect(csv).toContain('先行タスク (ISSUE-2) [→ blocks, primary]');
+
+      const jsonText = exportRecordsToJson(allRecs);
+      expect(jsonText).toContain('"email": "alice@example.com"');
+
+      // 移行しても事前指定 attachmentId / externalUrl / visibility / sourceSystem / 重複排除が保持される
+      const migrated = await migrateArchive(opened.source, {
+        migratedAt: '2026-12-10T02:00:00.000Z',
+      });
+      const migratedSavedSpecs = [...migrated.bundle.entries.keys()].filter(
+        (k) => k.startsWith('collections/c001/attachments/') && k.endsWith('.txt')
+      );
+      expect(migratedSavedSpecs).toHaveLength(1);
+      const migratedOpened = await openArchive(
+        await ZipArchiveSource.fromBytes(migrated.bundle.zipBytes, 'migrated-v11.zip')
+      );
+      try {
+        const mCol = migratedOpened.getCollection('c001')!;
+        expect(mCol.manifest.sourceSystem).toBe('jira');
+        const mRec1 = mCol.reader.getRecordById('ISSUE-1')!;
+        expect(mRec1.creator?.email).toBe('alice@example.com');
+        expect(mCol.reader.getCommentsForRecord('ISSUE-1')[0]?.visibility).toBe('internal');
+        const mAtts = mCol.reader.getAttachmentsForRecord('ISSUE-1');
+        expect(mAtts.find((a) => a.attachmentId === 'img_arch_01')?.ownerKind).toBe('body');
+        expect(mAtts.find((a) => a.originalName === 'External Design Doc')?.externalUrl).toBe(
+          'https://docs.google.com/document/d/abc123'
+        );
+      } finally {
+        await migratedOpened.closeAsync();
+      }
+    } finally {
+      await opened.closeAsync();
+    }
+
+    // 規約外の signatures/ ファイルは未登録ファイルとして検知される
+    const entriesWithEvilSig = {
+      ...entriesWithSig,
+      'signatures/evil.txt': encodeUtf8('malicious'),
+      'signatures/sub/checksums.json.jws': encodeUtf8('nested'),
+    };
+    const evilReport = await verifyArchiveSource(new MemoryArchiveSource(entriesWithEvilSig));
+    expect(evilReport.status).toBe('incomplete');
+    expect(evilReport.unlistedPaths).toEqual([
+      'signatures/evil.txt',
+      'signatures/sub/checksums.json.jws',
+    ]);
+    expect(evilReport.signaturePaths).toEqual(['signatures/checksums.json.jws']);
+  });
+
+  it('rejects duplicate (including case-insensitive) or invalid preassigned attachmentId and avoids auto-ID collision', async () => {
+    await expect(
+      build(
+        baseCollection({
+          records: [
+            {
+              recordId: '1',
+              fields: { $id: '1', title: 'dup' },
+              attachments: [
+                { attachmentId: 'Att_Dup', sourceFileId: 'f1', name: 'a.txt' },
+                { attachmentId: 'att_dup', sourceFileId: 'f2', name: 'b.txt' },
+              ],
+            },
+          ],
+        })
+      )
+    ).rejects.toThrow(/Duplicate preassigned attachmentId/);
+
+    await expect(
+      build(
+        baseCollection({
+          records: [
+            {
+              recordId: '1',
+              fields: { $id: '1', title: 'bad' },
+              attachments: [{ attachmentId: '../bad', sourceFileId: 'f1', name: 'a.txt' }],
+            },
+          ],
+        })
+      )
+    ).rejects.toThrow();
+
+    // 大文字事前指定 ATT000001 と自動採番が衝突せず att000002 へ退避すること
+    const builtCase = await build(
+      baseCollection({
+        records: [
+          {
+            recordId: '1',
+            fields: { $id: '1', title: 'case-safe' },
+            attachments: [
+              { attachmentId: 'ATT000001', sourceFileId: 'f-record', name: 'same.txt' },
+              { sourceFileId: 'f-comment', name: 'same.txt' },
+            ],
+          },
+        ],
+      })
+    );
+    const openedCase = await openArchive(
+      await ZipArchiveSource.fromBytes(builtCase.zipBytes, 'case-safe.zip')
+    );
+    try {
+      const atts = openedCase.getCollection('c001')!.reader.getAttachmentsForRecord('1');
+      expect(atts.map((a) => a.attachmentId).sort()).toEqual(['ATT000001', 'att000002']);
+    } finally {
+      await openedCase.closeAsync();
+    }
+  });
+
+  it('enforces 1 MiB signature limit on DirectoryHandleArchiveSource and treats empty date_range as is_empty', async () => {
+    const built = await build(
+      baseCollection({
+        normalizedSchema: {
+          formatVersion: ARCHIVE_FORMAT_VERSION,
+          archiveCollectionId: 'c001',
+          sourceSystem: 'generic',
+          sourceCollectionId: 'col-1',
+          namespace: null,
+          name: '汎用',
+          revision: '1',
+          fields: [
+            { code: '$id', label: 'ID', type: 'record_id' },
+            { code: 'period', label: '期間', type: 'date_range' },
+          ],
+        },
+        records: [
+          { recordId: '1', fields: { $id: '1', period: { start: null, end: null } } },
+          { recordId: '2', fields: { $id: '2', period: { start: '2026-04-01', end: null } } },
+        ],
+      })
+    );
+
+    // DirectoryHandleArchiveSource で 1 MiB 超の署名ファイルがバイパスされず unlistedPaths に計上される
+    const oversizedSig = new Uint8Array(1024 * 1024 + 10);
+    const makeFileHandle = (name: string, bytes: Uint8Array) => ({
+      kind: 'file' as const,
+      name,
+      getFile: async () => new File([bytes.slice()], name),
+    });
+
+    type MockDir = {
+      kind: 'directory';
+      name: string;
+      children: Map<string, ReturnType<typeof makeFileHandle> | MockDir>;
+      values: () => AsyncIterable<ReturnType<typeof makeFileHandle> | MockDir>;
+    };
+    const makeDir = (name: string): MockDir => {
+      const children = new Map<string, ReturnType<typeof makeFileHandle> | MockDir>();
+      return {
+        kind: 'directory',
+        name,
+        children,
+        async *values() {
+          for (const child of children.values()) yield child;
+        },
+      };
+    };
+    const rootDir = makeDir('archive');
+    const insertPath = (relPath: string, bytes: Uint8Array) => {
+      const parts = relPath.split('/');
+      let cur = rootDir;
+      for (let i = 0; i < parts.length - 1; i++) {
+        const seg = parts[i]!;
+        let next = cur.children.get(seg);
+        if (next?.kind !== 'directory') {
+          next = makeDir(seg);
+          cur.children.set(seg, next);
+        }
+        cur = next;
+      }
+      const fileName = parts[parts.length - 1]!;
+      cur.children.set(fileName, makeFileHandle(fileName, bytes));
+    };
+    for (const [p, b] of built.entries.entries()) insertPath(p, b);
+    insertPath('signatures/checksums.json.jws', oversizedSig);
+
+    const dirSource = await DirectoryHandleArchiveSource.open(rootDir);
+    const report = await verifyArchiveSource(dirSource);
+    expect(report.status).toBe('incomplete');
+    expect(report.signaturePaths).toEqual([]);
+    expect(report.unlistedPaths).toEqual(['signatures/checksums.json.jws']);
+
+    // 空の date_range `{ start: null, end: null }` は SQLite の is_empty 検索に一致する
+    const opened = await openArchive(await ZipArchiveSource.fromBytes(built.zipBytes, 'empty.zip'));
+    try {
+      const emptyRes = opened
+        .getCollection('c001')!
+        .reader.queryRecords({ filters: [{ fieldCode: 'period', operator: 'is_empty' }] });
+      expect(emptyRes.records.map((r) => r.recordId)).toEqual(['1']);
+    } finally {
+      await opened.closeAsync();
+    }
+  });
+});

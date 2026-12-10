@@ -1,0 +1,49 @@
+{
+  "name": "@herita/archive-format",
+  "version": "1.1.0",
+  "description": "Canonical Herita archive format specification (v1.1.0): Zod schemas, JSON Schemas, SQLite DDL, and path safety rules.",
+  "license": "MIT",
+  "type": "module",
+  "keywords": [
+    "herita",
+    "archive",
+    "format",
+    "schema",
+    "zod",
+    "sqlite"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/local-bias/herita.git",
+    "directory": "packages/archive-format"
+  },
+  "homepage": "https://github.com/local-bias/herita#readme",
+  "bugs": {
+    "url": "https://github.com/local-bias/herita/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsup",
+    "emit:schemas": "node ./scripts/emit-json-schemas.ts",
+    "check-types": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "zod": "^4.0.0"
+  }
+}

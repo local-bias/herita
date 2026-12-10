@@ -1,0 +1,61 @@
+{
+  "name": "@herita/mcp",
+  "version": "1.1.0",
+  "description": "Local, read-only, single-user MCP server for querying Herita archives offline.",
+  "license": "MIT",
+  "type": "module",
+  "keywords": [
+    "herita",
+    "archive",
+    "mcp",
+    "model-context-protocol",
+    "offline"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/local-bias/herita.git",
+    "directory": "packages/mcp"
+  },
+  "homepage": "https://github.com/local-bias/herita#readme",
+  "bugs": {
+    "url": "https://github.com/local-bias/herita/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "files": [
+    "dist",
+    "bin",
+    "README.md",
+    "LICENSE"
+  ],
+  "bin": {
+    "herita-mcp": "./bin/herita-mcp.mjs"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsup",
+    "check-types": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@herita/archive-core": "workspace:^",
+    "@herita/archive-format": "workspace:^",
+    "@herita/relation-engine": "workspace:^",
+    "@modelcontextprotocol/sdk": "^1.24.0",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@herita/test-fixtures": "workspace:*"
+  }
+}

@@ -1,0 +1,56 @@
+{
+  "name": "@herita/archive-core",
+  "version": "1.1.0",
+  "description": "Herita archive reader, writer, verifier, SQLite query engine, and CSV/JSON re-exporter.",
+  "license": "MIT",
+  "type": "module",
+  "keywords": [
+    "herita",
+    "archive",
+    "sqlite",
+    "zip",
+    "offline",
+    "checksum"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/local-bias/herita.git",
+    "directory": "packages/archive-core"
+  },
+  "homepage": "https://github.com/local-bias/herita#readme",
+  "bugs": {
+    "url": "https://github.com/local-bias/herita/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_LICENSES.md"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "default": "./dist/node.js"
+    }
+  },
+  "scripts": {
+    "build": "tsup",
+    "embed:wasm": "node ./scripts/embed-sqlite-wasm.mjs",
+    "check-types": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@herita/archive-format": "workspace:^",
+    "@sqlite.org/sqlite-wasm": "3.49.1-build4",
+    "client-zip": "^2.5.0"
+  }
+}

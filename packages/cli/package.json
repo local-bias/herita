@@ -1,0 +1,58 @@
+{
+  "name": "@herita/cli",
+  "version": "1.1.0",
+  "description": "CLI tool for inspecting, verifying, querying, and re-exporting Herita archives offline.",
+  "license": "MIT",
+  "type": "module",
+  "keywords": [
+    "herita",
+    "archive",
+    "cli",
+    "offline",
+    "verify"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/local-bias/herita.git",
+    "directory": "packages/cli"
+  },
+  "homepage": "https://github.com/local-bias/herita#readme",
+  "bugs": {
+    "url": "https://github.com/local-bias/herita/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "files": [
+    "dist",
+    "bin",
+    "README.md",
+    "LICENSE"
+  ],
+  "bin": {
+    "herita": "./bin/herita.mjs"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsup",
+    "check-types": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@herita/archive-core": "workspace:^",
+    "@herita/archive-format": "workspace:^"
+  },
+  "devDependencies": {
+    "@herita/test-fixtures": "workspace:*"
+  }
+}

@@ -1,0 +1,381 @@
+@import "tailwindcss";
+@import "./theme-tokens.css";
+
+/*
+ * shadcn/ui の意味変数を herita ビューアーのトークンへ対応付ける。
+ * コンポーネント側は従来どおり bg-card / text-muted-foreground 等で書け、値はテーマトークンに従う。
+ */
+:root {
+  --background: var(--bg);
+  --foreground: var(--ink);
+  --card: var(--surface);
+  --card-foreground: var(--ink);
+  --popover: var(--surface);
+  --popover-foreground: var(--ink);
+  --primary-foreground: var(--on-primary);
+  --secondary: var(--surface-sunken);
+  --secondary-foreground: var(--ink);
+  --muted: var(--surface-sunken);
+  --muted-foreground: var(--ink-muted);
+  --accent: var(--surface-sunken);
+  --accent-foreground: var(--ink);
+  --destructive: var(--danger);
+  --destructive-surface: var(--danger-soft);
+  --warning: var(--warning-ink);
+  --warning-surface: var(--sun-soft);
+  --success-surface: var(--success-soft);
+  --info: var(--info-ink);
+  --info-surface: var(--accent-tint);
+  --border: var(--line);
+  --input: var(--line-strong);
+  --ring: var(--focus-ring);
+  /* herita ロゴのリング部はブランドの青（cobalt）にそろえる */
+  --brand-ring: var(--cobalt);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-hover: var(--primary-hover);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-surface: var(--destructive-surface);
+  --color-on-danger: var(--on-danger);
+  --color-warning: var(--warning);
+  --color-warning-surface: var(--warning-surface);
+  --color-success: var(--success);
+  --color-success-surface: var(--success-surface);
+  --color-info: var(--info);
+  --color-info-surface: var(--info-surface);
+  --color-link: var(--link);
+  --color-cobalt: var(--cobalt);
+  --color-border: var(--border);
+  --color-border-strong: var(--line-strong);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  /*
+   * --font-sans / --font-mono / --radius-sm・md・lg は theme-tokens.css が同名で定義し、
+   * Tailwind 既定（@layer theme）より優先されるため、font-sans・rounded-md 等はそのままテーマトークンの値になる。
+   * 影は Tailwind が値をビルド時に展開するため、shadow-[var(--shadow-md)] と書く。
+   */
+}
+
+/*
+ * herita ビューアーの文字スタイル。text-display / text-heading-1 … text-meta として使う。
+ * 太さは 400 と 600 の2段（meta のみ等幅の 500）。
+ * 名前を増やしたら src/lib/utils.ts の tailwind-merge 設定にも追加する。
+ */
+@theme {
+  --text-display: 36px;
+  --text-display--line-height: 50px;
+  --text-display--letter-spacing: 0.02em;
+  --text-display--font-weight: 600;
+  --text-heading-1: 26px;
+  --text-heading-1--line-height: 38px;
+  --text-heading-1--letter-spacing: 0.02em;
+  --text-heading-1--font-weight: 600;
+  --text-heading-2: 20px;
+  --text-heading-2--line-height: 32px;
+  --text-heading-2--letter-spacing: 0.02em;
+  --text-heading-2--font-weight: 600;
+  --text-heading-3: 16px;
+  --text-heading-3--line-height: 26px;
+  --text-heading-3--font-weight: 600;
+  --text-body: 15px;
+  --text-body--line-height: 27px;
+  --text-body-sm: 13px;
+  --text-body-sm--line-height: 22px;
+  --text-caption: 12px;
+  --text-caption--line-height: 18px;
+  --text-code: 13px;
+  --text-code--line-height: 20px;
+  --text-meta: 11px;
+  --text-meta--line-height: 16px;
+  --text-meta--letter-spacing: 0.08em;
+  --text-meta--font-weight: 500;
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+
+  body {
+    background-color: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    font-size: 15px;
+    line-height: 27px;
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+/*
+ * React コンポーネント化していない見出し・表・リンク用の基本スタイル。
+ * hr- 接頭辞で定義し、components 層に置き、ユーティリティで上書きできるようにする。
+ */
+@layer components {
+  /* 見出し：分類ラベル（等幅・英数字）＋短い罫＋見出し＋リード */
+  .hr-heading__eyebrow {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    margin: 0 0 var(--space-2);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 16px;
+    font-weight: 500;
+    letter-spacing: 0.08em;
+    color: var(--ink-muted);
+  }
+  .hr-heading__rule {
+    display: inline-block;
+    flex: none;
+    width: var(--space-5);
+    height: 2px;
+    background: var(--cobalt);
+  }
+
+  /* 表：外枠は line、見出し行は surface-sunken＋line-strong の下線、縞模様なし */
+  .hr-table-wrap {
+    overflow-x: auto;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+  }
+  .hr-table-wrap:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+  }
+  .hr-table-wrap--stacked {
+    container-type: inline-size;
+  }
+  .hr-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+    line-height: 22px;
+    color: var(--ink);
+    text-align: left;
+  }
+  .hr-table th,
+  .hr-table td {
+    padding: var(--space-3) var(--space-4);
+    text-align: left;
+    vertical-align: top;
+    border-bottom: 1px solid var(--line);
+  }
+  .hr-table thead th {
+    background: var(--surface-sunken);
+    color: var(--ink-muted);
+    font-weight: 600;
+    font-size: 12px;
+    line-height: 18px;
+    letter-spacing: 0.04em;
+    border-bottom-color: var(--line-strong);
+    white-space: nowrap;
+  }
+  .hr-table tbody tr:last-child > * {
+    border-bottom: 0;
+  }
+  .hr-table .hr-table__num {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .hr-table .hr-table__mono {
+    font-family: var(--font-mono);
+    font-size: 12px;
+  }
+  /* クリックで詳細へ進む行のホバー（色を一段変えるだけ） */
+  .hr-table tbody tr.hr-table__row--link {
+    cursor: pointer;
+  }
+  .hr-table tbody tr.hr-table__row--link:hover > * {
+    background: var(--accent-tint);
+  }
+
+  /* 比較表：herita 列の強調と、狭いコンテナ幅でのスタック表示 */
+  .hr-table--comparison tbody th {
+    font-weight: 600;
+    color: var(--ink);
+    white-space: nowrap;
+  }
+  .hr-table--comparison thead th.hr-table__col-herita {
+    background: var(--accent-tint);
+    color: var(--info-ink);
+  }
+  .hr-table--comparison tbody td.hr-table__col-herita {
+    color: var(--ink);
+    font-weight: 600;
+  }
+  @container (width < 560px) {
+    .hr-table--comparison,
+    .hr-table--comparison thead,
+    .hr-table--comparison tbody,
+    .hr-table--comparison tr,
+    .hr-table--comparison th,
+    .hr-table--comparison td {
+      display: block;
+    }
+    .hr-table--comparison thead {
+      display: none;
+    }
+    .hr-table--comparison tbody tr {
+      border-bottom: 1px solid var(--line);
+    }
+    .hr-table--comparison tbody tr:last-child {
+      border-bottom: 0;
+    }
+    .hr-table--comparison tbody th {
+      background: var(--surface-sunken);
+      color: var(--ink-muted);
+      font-size: 12px;
+      line-height: 18px;
+      padding: var(--space-2) var(--space-4);
+      border-bottom: 1px solid var(--line);
+      white-space: normal;
+    }
+    .hr-table--comparison tbody td {
+      padding: var(--space-3) var(--space-4);
+      border-bottom: 1px solid var(--line);
+    }
+    .hr-table--comparison tbody tr:last-child > th,
+    .hr-table--comparison tbody tr:last-child > td {
+      border-bottom: 1px solid var(--line);
+    }
+    .hr-table--comparison tbody tr > td:last-child {
+      border-bottom: 0;
+    }
+    .hr-table--comparison tbody td::before {
+      content: attr(data-label) "：";
+      display: block;
+      font-size: 11px;
+      line-height: 16px;
+      font-weight: 600;
+      color: var(--ink-muted);
+      margin-bottom: var(--space-1);
+    }
+    .hr-table--comparison tbody td.hr-table__col-herita::before {
+      color: var(--info-ink);
+    }
+    .hr-table--comparison tbody td.hr-table__col-herita {
+      background: var(--accent-tint);
+    }
+  }
+
+  /* 本文中のリンク：色だけに頼らず常に下線を付ける */
+  .hr-link {
+    color: var(--link);
+    text-decoration: underline;
+    text-decoration-thickness: 1px;
+    text-underline-offset: 3px;
+    cursor: pointer;
+  }
+  .hr-link:hover {
+    text-decoration-thickness: 2px;
+  }
+}
+
+/* サニタイズ済み RICH_TEXT 内の最小限タイポグラフィ */
+.herita-richtext {
+  font-size: 13px;
+  line-height: 22px;
+  word-break: break-word;
+}
+.herita-richtext p {
+  margin-block: var(--space-1);
+}
+.herita-richtext ul,
+.herita-richtext ol {
+  margin-block: var(--space-1);
+  padding-inline-start: var(--space-5);
+}
+.herita-richtext ul {
+  list-style: disc;
+}
+.herita-richtext ol {
+  list-style: decimal;
+}
+.herita-richtext a {
+  color: var(--link);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.herita-richtext table {
+  border-collapse: collapse;
+  margin-block: var(--space-2);
+}
+.herita-richtext th,
+.herita-richtext td {
+  border: 1px solid var(--line);
+  padding: var(--space-1) var(--space-2);
+}
+.herita-richtext h1,
+.herita-richtext h2,
+.herita-richtext h3,
+.herita-richtext h4,
+.herita-richtext h5,
+.herita-richtext h6 {
+  font-weight: 600;
+  margin-block: var(--space-3) var(--space-1);
+}
+.herita-richtext h1 {
+  font-size: 18px;
+  line-height: 26px;
+}
+.herita-richtext h2 {
+  font-size: 16px;
+  line-height: 24px;
+}
+.herita-richtext h3 {
+  font-size: 14px;
+  line-height: 22px;
+}
+.herita-richtext blockquote {
+  border-inline-start: 3px solid var(--line-strong);
+  color: var(--ink-muted);
+  margin-block: var(--space-2);
+  padding-inline-start: var(--space-3);
+}
+.herita-richtext pre {
+  background: var(--surface-sunken);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  margin-block: var(--space-2);
+  overflow-x: auto;
+  padding: var(--space-2) var(--space-3);
+}
+.herita-richtext code {
+  background: var(--surface-sunken);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 1px 4px;
+}
+.herita-richtext pre code {
+  background: transparent;
+  padding: 0;
+}
+.herita-richtext hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin-block: var(--space-3);
+}
+
+@media print {
+  body {
+    background: var(--surface);
+  }
+}

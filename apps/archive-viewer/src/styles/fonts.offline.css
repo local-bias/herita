@@ -1,0 +1,6 @@
+/*
+ * オフライン版（単一 HTML）用の書体定義は空にする。
+ * IBM Plex Sans JP を全サブセット埋め込むと数 MB 単位で肥大化するため、
+ * --font-sans / --font-mono のフォールバック（Hiragino Sans / Noto Sans JP / system-ui 等）で表示する。
+ * vite.config.offline.ts のエイリアスで fonts.css の代わりにこのファイルが使われる。
+ */

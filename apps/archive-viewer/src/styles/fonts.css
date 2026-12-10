@@ -1,0 +1,10 @@
+/*
+ * herita ビューアーの書体（web 版のみ）。
+ * CSP の font-src 'self' に合わせ、Google Fonts ではなく fontsource で自己ホストする。
+ * unicode-range でサブセット分割されているため、ブラウザは表示に必要な分だけ取得する。
+ * 太さは既定のウェイトとして sans 400/600、mono 400/500 のみ読み込む。
+ */
+@import "@fontsource/ibm-plex-sans-jp/400.css";
+@import "@fontsource/ibm-plex-sans-jp/600.css";
+@import "@fontsource/ibm-plex-mono/400.css";
+@import "@fontsource/ibm-plex-mono/500.css";

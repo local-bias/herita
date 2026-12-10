@@ -1,0 +1,51 @@
+{
+  "name": "herita",
+  "private": true,
+  "version": "1.1.0",
+  "description": "Open-source portable business data archive format, core libraries, CLI, local MCP server, and offline-first viewer.",
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@10.29.3",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/local-bias/herita.git"
+  },
+  "homepage": "https://github.com/local-bias/herita#readme",
+  "bugs": {
+    "url": "https://github.com/local-bias/herita/issues"
+  },
+  "scripts": {
+    "dev": "pnpm --filter @herita/archive-viewer dev",
+    "embed:wasm": "pnpm --filter @herita/archive-core embed:wasm",
+    "build:packages": "pnpm -r --filter \"./packages/*\" --if-present build",
+    "build:viewer": "pnpm --filter @herita/archive-viewer build:all",
+    "build:web": "pnpm --filter @herita/archive-viewer build:web",
+    "build:offline": "pnpm --filter @herita/archive-viewer build:offline",
+    "build": "pnpm run build:packages && pnpm run build:viewer",
+    "verify:build": "node ./apps/archive-viewer/scripts/verify-build-artifacts.mjs",
+    "emit:schemas": "pnpm --filter @herita/archive-format emit:schemas",
+    "cli": "node ./packages/cli/bin/herita.mjs",
+    "mcp": "node ./packages/mcp/bin/herita-mcp.mjs",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check-types": "pnpm -r check-types",
+    "lint": "biome check .",
+    "lint:fix": "biome check --write .",
+    "changeset": "changeset",
+    "version-packages": "changeset version",
+    "release:packages": "pnpm run build:packages && changeset publish"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.3.11",
+    "@changesets/cli": "^2.29.4",
+    "@types/node": "^22.15.0",
+    "tsup": "^8.5.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.4"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  }
+}

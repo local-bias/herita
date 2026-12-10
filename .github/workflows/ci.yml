@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Build, Lint, Typecheck & Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build publishable packages
+        run: pnpm run build:packages
+
+      - name: Lint & format check (Biome)
+        run: pnpm lint
+
+      - name: Typecheck all workspace packages
+        run: pnpm check-types
+
+      - name: Run unit & acceptance tests
+        run: pnpm test
+
+      - name: Verify generated JSON Schemas are up to date
+        run: |
+          pnpm emit:schemas
+          git diff --exit-code docs/schemas/v1
+          untracked="$(git ls-files --others --exclude-standard -- docs/schemas/v1)"
+          if [ -n "$untracked" ]; then
+            echo "Untracked schema files detected:"
+            echo "$untracked"
+            exit 1
+          fi
+
+      - name: Build offline & Web/PWA viewer bundles
+        run: pnpm run build:viewer
+
+      - name: Verify viewer build artifacts
+        run: pnpm verify:build
+
+      - name: CLI & MCP smoke test
+        run: |
+          pnpm cli --version
+          pnpm cli sample --out /tmp/herita-ci-sample.zip
+          pnpm cli verify /tmp/herita-ci-sample.zip
+          pnpm cli inspect /tmp/herita-ci-sample.zip
+          pnpm mcp --version
+
+      - name: Verify npm package tarballs
+        run: |
+          cmp -s THIRD_PARTY_LICENSES.md packages/archive-core/THIRD_PARTY_LICENSES.md || {
+            echo "THIRD_PARTY_LICENSES.md and packages/archive-core/THIRD_PARTY_LICENSES.md are out of sync"
+            exit 1
+          }
+          rm -rf /tmp/herita-pack-check
+          mkdir -p /tmp/herita-pack-check
+          for pkg in archive-format archive-core relation-engine cli mcp; do
+            pnpm --dir "packages/$pkg" pack --pack-destination /tmp/herita-pack-check
+          done
+          for tgz in /tmp/herita-pack-check/*.tgz; do
+            tar -tzf "$tgz" | grep -qx 'package/LICENSE'
+            tar -tzf "$tgz" | grep -qx 'package/README.md'
+            tar -tzf "$tgz" | grep -qx 'package/dist/index.js'
+            tar -tzf "$tgz" | grep -qx 'package/dist/index.d.ts'
+            case "$(basename "$tgz")" in
+              herita-archive-core-*.tgz)
+                tar -tzf "$tgz" | grep -qx 'package/THIRD_PARTY_LICENSES.md'
+                ;;
+            esac
+            if tar -xOf "$tgz" package/package.json | grep -q 'workspace:'; then
+              echo "Unresolved workspace: reference in $tgz package.json"
+              exit 1
+            fi
+            if tar -xOf "$tgz" package/dist/index.js | grep -qE 'workspace:|@herita/test-fixtures'; then
+              echo "Unexpected workspace or private fixture reference in $tgz dist/index.js"
+              exit 1
+            fi
+          done

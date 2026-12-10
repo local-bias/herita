@@ -1,0 +1,355 @@
+{
+  "$id": "https://herita.dev/schemas/v1/strict/schema.schema.json",
+  "title": "herita schema strict writer schema (format v1.1.0)",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "formatVersion": {
+      "type": "string",
+      "pattern": "^1\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$"
+    },
+    "archiveCollectionId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sourceSystem": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sourceSystemId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sourceCollectionId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "namespace": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "name": {
+      "type": "string"
+    },
+    "description": {
+      "type": "string"
+    },
+    "revision": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "titleFieldCode": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "displayKeyFieldCode": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "fields": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "minLength": 1
+          },
+          "label": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "text",
+              "multiline_text",
+              "rich_text",
+              "link",
+              "email",
+              "phone",
+              "number",
+              "currency",
+              "percent",
+              "duration",
+              "rating",
+              "boolean",
+              "date",
+              "time",
+              "datetime",
+              "date_range",
+              "datetime_range",
+              "single_select",
+              "multi_select",
+              "user",
+              "group",
+              "reference",
+              "file",
+              "subtable",
+              "related_list",
+              "address",
+              "geo",
+              "autonumber",
+              "json",
+              "record_id",
+              "created_at",
+              "updated_at",
+              "created_by",
+              "updated_by"
+            ]
+          },
+          "sourceType": {
+            "type": "string"
+          },
+          "required": {
+            "type": "boolean"
+          },
+          "unique": {
+            "type": "boolean"
+          },
+          "computed": {
+            "type": "boolean"
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "value": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "index": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "value",
+                "label"
+              ],
+              "additionalProperties": {}
+            }
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "html",
+              "markdown"
+            ]
+          },
+          "currencyCode": {
+            "type": "string",
+            "minLength": 1
+          },
+          "currencyFieldCode": {
+            "type": "string",
+            "minLength": 1
+          },
+          "scale": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "unit": {
+            "type": "string"
+          },
+          "unitPosition": {
+            "type": "string",
+            "enum": [
+              "before",
+              "after"
+            ]
+          },
+          "ratingMax": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "sourceMeta": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {}
+          },
+          "subtableFields": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "label": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "text",
+                    "multiline_text",
+                    "rich_text",
+                    "link",
+                    "email",
+                    "phone",
+                    "number",
+                    "currency",
+                    "percent",
+                    "duration",
+                    "rating",
+                    "boolean",
+                    "date",
+                    "time",
+                    "datetime",
+                    "date_range",
+                    "datetime_range",
+                    "single_select",
+                    "multi_select",
+                    "user",
+                    "group",
+                    "reference",
+                    "file",
+                    "address",
+                    "geo",
+                    "autonumber",
+                    "json",
+                    "created_at",
+                    "updated_at",
+                    "created_by",
+                    "updated_by"
+                  ]
+                },
+                "sourceType": {
+                  "type": "string"
+                },
+                "required": {
+                  "type": "boolean"
+                },
+                "unique": {
+                  "type": "boolean"
+                },
+                "computed": {
+                  "type": "boolean"
+                },
+                "options": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "value": {
+                        "type": "string"
+                      },
+                      "label": {
+                        "type": "string"
+                      },
+                      "index": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "value",
+                      "label"
+                    ],
+                    "additionalProperties": {}
+                  }
+                },
+                "format": {
+                  "type": "string",
+                  "enum": [
+                    "html",
+                    "markdown"
+                  ]
+                },
+                "currencyCode": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "currencyFieldCode": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "scale": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "unit": {
+                  "type": "string"
+                },
+                "unitPosition": {
+                  "type": "string",
+                  "enum": [
+                    "before",
+                    "after"
+                  ]
+                },
+                "ratingMax": {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "sourceMeta": {
+                  "type": "object",
+                  "propertyNames": {
+                    "type": "string"
+                  },
+                  "additionalProperties": {}
+                }
+              },
+              "required": [
+                "code",
+                "label",
+                "type"
+              ],
+              "additionalProperties": {}
+            }
+          }
+        },
+        "required": [
+          "code",
+          "label",
+          "type"
+        ],
+        "additionalProperties": {}
+      }
+    },
+    "sourceMeta": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string"
+      },
+      "additionalProperties": {}
+    }
+  },
+  "required": [
+    "formatVersion",
+    "archiveCollectionId",
+    "sourceSystem",
+    "sourceCollectionId",
+    "name",
+    "revision",
+    "fields"
+  ],
+  "additionalProperties": {}
+}

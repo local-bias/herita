@@ -1,0 +1,292 @@
+{
+  "$id": "https://herita.dev/schemas/v1/strict/views.schema.json",
+  "title": "herita views strict writer schema (format v1.1.0)",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "formatVersion": {
+      "type": "string",
+      "pattern": "^1\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$"
+    },
+    "archiveCollectionId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "views": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "name": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "list",
+              "board",
+              "calendar",
+              "gallery",
+              "timeline",
+              "custom"
+            ]
+          },
+          "isDefault": {
+            "type": "boolean"
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "sort": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "fieldCode": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "direction": {
+                  "type": "string",
+                  "enum": [
+                    "asc",
+                    "desc"
+                  ]
+                }
+              },
+              "required": [
+                "fieldCode",
+                "direction"
+              ],
+              "additionalProperties": {}
+            }
+          },
+          "filter": {
+            "$ref": "#/$defs/FilterExpr"
+          },
+          "sourceFilter": {
+            "type": "object",
+            "properties": {
+              "dialect": {
+                "type": "string",
+                "minLength": 1
+              },
+              "expression": {
+                "type": "string"
+              },
+              "evaluable": {
+                "type": "boolean"
+              },
+              "unsupportedReason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "dialect",
+              "expression",
+              "evaluable"
+            ],
+            "additionalProperties": {}
+          },
+          "groupByFieldCode": {
+            "type": "string",
+            "minLength": 1
+          },
+          "dateFieldCode": {
+            "type": "string",
+            "minLength": 1
+          },
+          "endDateFieldCode": {
+            "type": "string",
+            "minLength": 1
+          },
+          "coverFieldCode": {
+            "type": "string",
+            "minLength": 1
+          },
+          "sourceMeta": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {}
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "fields"
+        ],
+        "additionalProperties": {}
+      }
+    },
+    "sourceMeta": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string"
+      },
+      "additionalProperties": {}
+    }
+  },
+  "required": [
+    "formatVersion",
+    "archiveCollectionId",
+    "views"
+  ],
+  "additionalProperties": {},
+  "$defs": {
+    "FilterExpr": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "and",
+                "or"
+              ]
+            },
+            "conditions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/FilterExpr"
+              }
+            }
+          },
+          "required": [
+            "op",
+            "conditions"
+          ],
+          "additionalProperties": {}
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "not"
+            },
+            "condition": {
+              "$ref": "#/$defs/FilterExpr"
+            }
+          },
+          "required": [
+            "op",
+            "condition"
+          ],
+          "additionalProperties": {}
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "eq",
+                "neq",
+                "lt",
+                "lte",
+                "gt",
+                "gte",
+                "contains",
+                "not_contains"
+              ]
+            },
+            "fieldCode": {
+              "type": "string",
+              "minLength": 1
+            },
+            "subtableCode": {
+              "type": "string",
+              "minLength": 1
+            },
+            "value": {
+              "type": [
+                "string",
+                "number",
+                "boolean"
+              ]
+            }
+          },
+          "required": [
+            "op",
+            "fieldCode",
+            "value"
+          ],
+          "additionalProperties": {}
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "in",
+                "not_in"
+              ]
+            },
+            "fieldCode": {
+              "type": "string",
+              "minLength": 1
+            },
+            "subtableCode": {
+              "type": "string",
+              "minLength": 1
+            },
+            "value": {
+              "type": "array",
+              "items": {
+                "type": [
+                  "string",
+                  "number",
+                  "boolean"
+                ]
+              }
+            }
+          },
+          "required": [
+            "op",
+            "fieldCode",
+            "value"
+          ],
+          "additionalProperties": {}
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "is_empty",
+                "is_not_empty"
+              ]
+            },
+            "fieldCode": {
+              "type": "string",
+              "minLength": 1
+            },
+            "subtableCode": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "op",
+            "fieldCode"
+          ],
+          "additionalProperties": {}
+        }
+      ]
+    }
+  }
+}

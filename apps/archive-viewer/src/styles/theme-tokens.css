@@ -1,0 +1,97 @@
+/*
+ * herita ビューアー デザイントークン。
+ * - ライト / ダークは OS の配色設定に追従する
+ * - 印刷は常にライト配色とする
+ */
+
+:root {
+  color-scheme: light dark;
+
+  /* 段階色（画面では意味トークンを使い、直接指定は図版のみ） */
+  --cobalt-050: #f0f5ff;
+  --cobalt-100: #dfe9ff;
+  --cobalt-200: #bcd2ff;
+  --cobalt-300: #8db2fb;
+  --cobalt-400: #5a8ef0;
+  --cobalt-500: #2c6fe3;
+  --cobalt-600: #0a5dd2;
+  --cobalt-700: #0649b3;
+  --cobalt-800: #033a8d;
+  --cobalt-900: #0c2559;
+
+  /* 意味トークン（ライト） */
+  --bg: #f5f7fb;
+  --surface: #ffffff;
+  --surface-sunken: #edf1f7;
+  --line: #dde3ec;
+  --line-strong: #7b8591;
+  --ink: #16202b;
+  --ink-muted: #525c68;
+  --cobalt: var(--cobalt-600);
+  --accent-tint: var(--cobalt-050);
+  --primary: var(--cobalt-600);
+  --primary-hover: var(--cobalt-700);
+  --on-primary: #ffffff;
+  --link: var(--cobalt-600);
+  --info-ink: var(--cobalt-700);
+  --sun: #e7ba54;
+  --on-sun: #16202b;
+  --sun-soft: #fbf1d9;
+  --warning-ink: #7a5a10;
+  --success: #287454;
+  --success-soft: #e3f2ea;
+  --danger: #b5442f;
+  --danger-soft: #fbe9e5;
+  --on-danger: #ffffff;
+  --focus-ring: var(--cobalt-600);
+
+  --shadow-sm: 0 1px 2px rgba(22, 32, 43, 0.05);
+  --shadow-md: 0 8px 24px rgba(22, 32, 43, 0.1), 0 1px 3px rgba(22, 32, 43, 0.06);
+
+  /* 余白・角丸 */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --space-7: 48px;
+  --space-8: 64px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-full: 999px;
+
+  /* 書体（web 版は fonts.css で IBM Plex を自己ホスト、オフライン版は後続のフォールバックで表示） */
+  --font-sans: "IBM Plex Sans JP", "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+@media screen and (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0b1220;
+    --surface: #131c2b;
+    --surface-sunken: #080d17;
+    --line: #26303f;
+    --line-strong: #6b7682;
+    --ink: #e7ecf0;
+    --ink-muted: #a9b2bc;
+    --cobalt: var(--cobalt-400);
+    --accent-tint: #142446;
+    --primary: var(--cobalt-500);
+    --primary-hover: var(--cobalt-600);
+    --link: var(--cobalt-300);
+    --info-ink: var(--cobalt-200);
+    --sun-soft: #2c2414;
+    --warning-ink: #ecc76a;
+    --success: #6cc59e;
+    --success-soft: #12291f;
+    --danger: #f08b74;
+    --danger-soft: #33191a;
+    --on-danger: #16202b;
+    --focus-ring: var(--cobalt-300);
+
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
+    --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.5), 0 1px 3px rgba(0, 0, 0, 0.4);
+  }
+}

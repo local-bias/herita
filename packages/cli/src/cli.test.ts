@@ -1,0 +1,234 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { encodeUtf8 } from '@herita/archive-core';
+import {
+  buildLegacyCollectionsArchive,
+  buildLegacyPrototypeArchive,
+  buildSampleDemoArchive,
+} from '@herita/test-fixtures';
+import { afterEach, describe, expect, it } from 'vitest';
+import { runCli } from './index.ts';
+
+const createCaptureIo = () => {
+  let out = '';
+  let err = '';
+  return {
+    io: {
+      stdout: (t: string) => {
+        out += t;
+      },
+      stderr: (t: string) => {
+        err += t;
+      },
+    },
+    getOut: () => out,
+    getErr: () => err,
+  };
+};
+
+describe('@herita/cli', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    for (const dir of tempDirs.splice(0)) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  const makeTempDir = async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'herita-cli-test-'));
+    tempDirs.push(dir);
+    return dir;
+  };
+
+  it('generates sample ZIP, inspects, verifies, queries (short JP), and exports CSV/JSON', async () => {
+    const dir = await makeTempDir();
+    const zipPath = join(dir, 'demo.zip');
+
+    // 1. sample
+    const sampleCap = createCaptureIo();
+    expect(await runCli(['sample', '--out', zipPath], sampleCap.io)).toBe(0);
+    expect(sampleCap.getOut()).toContain('サンプルアーカイブを生成しました');
+
+    // 2. inspect --json
+    const inspectCap = createCaptureIo();
+    expect(await runCli(['inspect', zipPath, '--json'], inspectCap.io)).toBe(0);
+    const inspected = JSON.parse(inspectCap.getOut());
+    expect(inspected.manifest.archiveId).toBe('herita-demo-2026-01');
+    expect(inspected.manifest.collections).toHaveLength(3);
+
+    // 3. verify --json
+    const verifyCap = createCaptureIo();
+    expect(await runCli(['verify', zipPath, '--json'], verifyCap.io)).toBe(0);
+    const verified = JSON.parse(verifyCap.getOut());
+    expect(verified.status).toBe('valid');
+
+    // 4. query (2-char JP LIKE fallback + --json)
+    const queryCap = createCaptureIo();
+    expect(
+      await runCli(
+        ['query', zipPath, '--collection', 'c001', '--search', '佐藤', '--json'],
+        queryCap.io
+      )
+    ).toBe(0);
+    const queried = JSON.parse(queryCap.getOut());
+    expect(queried.total).toBeGreaterThanOrEqual(1);
+    expect(queried.records.some((r: { recordId?: string }) => r.recordId === '1')).toBe(true);
+
+    // 5. export CSV to file & JSON to stdout
+    const csvOutPath = join(dir, 'out.csv');
+    const csvCap = createCaptureIo();
+    expect(
+      await runCli(
+        ['export', zipPath, '--collection', '案件管理', '--format', 'csv', '--out', csvOutPath],
+        csvCap.io
+      )
+    ).toBe(0);
+    const csvText = await readFile(csvOutPath, 'utf8');
+    expect(csvText.startsWith('\uFEFF')).toBe(true);
+    expect(csvText).toContain('PRJ-2025-001');
+
+    const jsonCap = createCaptureIo();
+    expect(
+      await runCli(['export', zipPath, '--collection', '102', '--format', 'json'], jsonCap.io)
+    ).toBe(0);
+    const exportedJson = JSON.parse(jsonCap.getOut());
+    expect(exportedJson).toHaveLength(4);
+  });
+
+  it('exits with code 1 when verifying a tampered extracted archive directory', async () => {
+    const dir = await makeTempDir();
+    const built = await buildSampleDemoArchive();
+    const extracted = join(dir, 'tampered');
+    for (const [relPath, bytes] of built.entries.entries()) {
+      const full = join(extracted, relPath);
+      await mkdir(dirname(full), { recursive: true });
+      await writeFile(full, bytes);
+    }
+    await writeFile(join(extracted, 'README.md'), encodeUtf8('tampered readme'));
+
+    const cap = createCaptureIo();
+    const code = await runCli(['verify', extracted, '--json'], cap.io);
+    expect(code).toBe(1);
+    const report = JSON.parse(cap.getOut());
+    expect(report.status).toBe('tampered');
+    expect(report.mismatches.some((m: { path: string }) => m.path === 'README.md')).toBe(true);
+
+    // records.sqlite 自体が破損していても verify --json が SHA-256 不一致を返せること
+    await writeFile(
+      join(extracted, 'collections/c001/records.sqlite'),
+      encodeUtf8('corrupted-sqlite')
+    );
+    const sqliteCap = createCaptureIo();
+    expect(await runCli(['verify', extracted, '--json'], sqliteCap.io)).toBe(1);
+    const sqliteReport = JSON.parse(sqliteCap.getOut());
+    expect(sqliteReport.status).toBe('tampered');
+    expect(
+      sqliteReport.mismatches.some(
+        (m: { path: string }) => m.path === 'collections/c001/records.sqlite'
+      )
+    ).toBe(true);
+
+    // --quiet 指定時は出力なし・終了コード 1
+    const quietCap = createCaptureIo();
+    expect(await runCli(['verify', extracted, '--quiet'], quietCap.io)).toBe(1);
+    expect(quietCap.getOut()).toBe('');
+    expect(quietCap.getErr()).toBe('');
+
+    // サブコマンド --help は終了コード 0、不正オプションは終了コード 2
+    const helpCap = createCaptureIo();
+    expect(await runCli(['verify', '--help'], helpCap.io)).toBe(0);
+    const badOptCap = createCaptureIo();
+    expect(await runCli(['query', extracted, '--limit', '10abc'], badOptCap.io)).toBe(2);
+  });
+
+  it('inspects and migrates legacy prototype archives via CLI', async () => {
+    const dir = await makeTempDir();
+    const legacy = await buildLegacyPrototypeArchive();
+    const legacyPath = join(dir, 'old.zip');
+    const migratedPath = join(dir, 'migrated.herita.zip');
+    await writeFile(legacyPath, legacy.zipBytes);
+
+    // 旧アーカイブの inspect
+    const inspectCap = createCaptureIo();
+    expect(await runCli(['inspect', legacyPath], inspectCap.io)).toBe(0);
+    expect(inspectCap.getOut()).toContain('旧プロトタイプ形式');
+
+    // 同一パス出力は終了コード 2 で拒否
+    const sameCap = createCaptureIo();
+    expect(await runCli(['migrate', legacyPath, '--out', legacyPath], sameCap.io)).toBe(2);
+
+    // migrate --json で新形式へ移行
+    const migrateCap = createCaptureIo();
+    expect(
+      await runCli(['migrate', legacyPath, '--out', migratedPath, '--json'], migrateCap.io)
+    ).toBe(0);
+    const migratedJson = JSON.parse(migrateCap.getOut());
+    expect(migratedJson.sourceFormatVariant).toBe('legacy-v1-apps');
+    expect(migratedJson.outputVerification.status).toBe('valid');
+    expect(migratedJson.collectionIdMap).toEqual({ a001: 'c001', a002: 'c002' });
+
+    // 移行後の ZIP を verify & inspect して正常性を確認
+    const verifyCap = createCaptureIo();
+    expect(await runCli(['verify', migratedPath, '--json'], verifyCap.io)).toBe(0);
+    expect(JSON.parse(verifyCap.getOut()).status).toBe('valid');
+
+    const postInspectCap = createCaptureIo();
+    expect(await runCli(['inspect', migratedPath, '--json'], postInspectCap.io)).toBe(0);
+    const postInspected = JSON.parse(postInspectCap.getOut());
+    expect(postInspected.formatVariant).toBe('v1');
+    expect(postInspected.manifest.collections).toHaveLength(2);
+
+    // 展開済み旧ディレクトリからの移行および --allow-tampered の挙動確認
+    const legacyDir = join(dir, 'legacy-extracted');
+    for (const [relPath, bytes] of legacy.entries.entries()) {
+      const full = join(legacyDir, relPath);
+      await mkdir(dirname(full), { recursive: true });
+      await writeFile(full, bytes);
+    }
+    const dirMigratedPath = join(dir, 'from-dir.herita.zip');
+    const dirMigrateCap = createCaptureIo();
+    expect(
+      await runCli(['migrate', legacyDir, '--out', dirMigratedPath, '--json'], dirMigrateCap.io)
+    ).toBe(0);
+    expect(JSON.parse(dirMigrateCap.getOut()).outputVerification.status).toBe('valid');
+
+    // 改ざん後は --allow-tampered なしで失敗（終了コード 1）、指定ありで成功（終了コード 0）
+    await writeFile(join(legacyDir, 'README.md'), encodeUtf8('tampered'));
+    const blockedCap = createCaptureIo();
+    expect(
+      await runCli(['migrate', legacyDir, '--out', join(dir, 'blocked.zip')], blockedCap.io)
+    ).toBe(1);
+
+    const forcedOutPath = join(dir, 'forced.herita.zip');
+    const forcedCap = createCaptureIo();
+    expect(
+      await runCli(
+        ['migrate', legacyDir, '--out', forcedOutPath, '--allow-tampered', '--json'],
+        forcedCap.io
+      )
+    ).toBe(0);
+    const forcedJson = JSON.parse(forcedCap.getOut());
+    expect(forcedJson.sourceVerification.status).toBe('tampered');
+    expect(forcedJson.outputVerification.status).toBe('valid');
+
+    // 中間版 v1.0.0（data-archive@2.0.0 collections/ 形式）の inspect と migrate
+    const v200 = await buildLegacyCollectionsArchive();
+    const v200Path = join(dir, 'v200.zip');
+    const v200MigratedPath = join(dir, 'v200-migrated.herita.zip');
+    await writeFile(v200Path, v200.zipBytes);
+
+    const v200Inspect = createCaptureIo();
+    expect(await runCli(['inspect', v200Path], v200Inspect.io)).toBe(0);
+    expect(v200Inspect.getOut()).toContain('旧 v1.0.0 中間形式');
+
+    const v200Migrate = createCaptureIo();
+    expect(
+      await runCli(['migrate', v200Path, '--out', v200MigratedPath, '--json'], v200Migrate.io)
+    ).toBe(0);
+    const v200MigrateJson = JSON.parse(v200Migrate.getOut());
+    expect(v200MigrateJson.sourceFormatVariant).toBe('legacy-v1-collections');
+    expect(v200MigrateJson.outputVerification.status).toBe('valid');
+  });
+});

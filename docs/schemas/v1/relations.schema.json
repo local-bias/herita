@@ -1,0 +1,529 @@
+{
+  "$id": "https://herita.dev/schemas/v1/relations.schema.json",
+  "title": "herita relations (format v1.1.0)",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "formatVersion": {
+      "type": "string",
+      "pattern": "^1\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$"
+    },
+    "relations": {
+      "type": "array",
+      "items": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "type": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "reference",
+                      "lookup",
+                      "relatedRecords",
+                      "action"
+                    ]
+                  },
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "cardinality": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "one",
+                      "many"
+                    ]
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
+              },
+              "source": {
+                "type": "object",
+                "properties": {
+                  "archiveCollectionId": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "fieldCode": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "subtableCode": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "archiveCollectionId"
+                ],
+                "additionalProperties": {}
+              },
+              "targets": {
+                "minItems": 1,
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "sourceSystem": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "sourceSystemId": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "sourceCollectionId": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "namespace": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "archiveCollectionId": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "status": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "enum": [
+                            "included",
+                            "not_included",
+                            "inaccessible",
+                            "unsupported"
+                          ]
+                        },
+                        {
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "key": {
+                      "$ref": "#/$defs/RelationKeyRef"
+                    }
+                  },
+                  "required": [
+                    "sourceSystemId",
+                    "sourceCollectionId",
+                    "archiveCollectionId",
+                    "status"
+                  ],
+                  "additionalProperties": {}
+                }
+              },
+              "join": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "sourceKey": {
+                      "$ref": "#/$defs/RelationKeyRef"
+                    },
+                    "targetKey": {
+                      "$ref": "#/$defs/RelationKeyRef"
+                    }
+                  },
+                  "required": [
+                    "sourceKey",
+                    "targetKey"
+                  ],
+                  "additionalProperties": {}
+                }
+              },
+              "fieldMappings": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "sourceFieldCode": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "targetFieldCode": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  },
+                  "required": [
+                    "sourceFieldCode",
+                    "targetFieldCode"
+                  ],
+                  "additionalProperties": {}
+                }
+              },
+              "filter": {
+                "$ref": "#/$defs/FilterExpr"
+              },
+              "sourceFilter": {
+                "type": "object",
+                "properties": {
+                  "dialect": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "expression": {
+                    "type": "string"
+                  },
+                  "evaluable": {
+                    "type": "boolean"
+                  },
+                  "unsupportedReason": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "dialect",
+                  "expression",
+                  "evaluable"
+                ],
+                "additionalProperties": {}
+              },
+              "sort": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "fieldCode": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "direction": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "enum": [
+                            "asc",
+                            "desc"
+                          ]
+                        },
+                        {
+                          "type": "string"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "fieldCode",
+                    "direction"
+                  ],
+                  "additionalProperties": {}
+                }
+              },
+              "displayFields": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "rawDefinition": {}
+            },
+            "required": [
+              "id",
+              "type",
+              "source",
+              "targets"
+            ],
+            "additionalProperties": {}
+          },
+          {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "type": {
+                "type": "string",
+                "minLength": 1,
+                "not": {
+                  "enum": [
+                    "reference",
+                    "lookup",
+                    "relatedRecords",
+                    "action"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "id",
+              "type"
+            ],
+            "additionalProperties": {}
+          }
+        ]
+      }
+    }
+  },
+  "required": [
+    "formatVersion",
+    "relations"
+  ],
+  "additionalProperties": {},
+  "$defs": {
+    "FilterExpr": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "and",
+                "or"
+              ]
+            },
+            "conditions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/FilterExpr"
+              }
+            }
+          },
+          "required": [
+            "op",
+            "conditions"
+          ],
+          "additionalProperties": {}
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "not"
+            },
+            "condition": {
+              "$ref": "#/$defs/FilterExpr"
+            }
+          },
+          "required": [
+            "op",
+            "condition"
+          ],
+          "additionalProperties": {}
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "eq",
+                "neq",
+                "lt",
+                "lte",
+                "gt",
+                "gte",
+                "contains",
+                "not_contains"
+              ]
+            },
+            "fieldCode": {
+              "type": "string",
+              "minLength": 1
+            },
+            "subtableCode": {
+              "type": "string",
+              "minLength": 1
+            },
+            "value": {
+              "type": [
+                "string",
+                "number",
+                "boolean"
+              ]
+            }
+          },
+          "required": [
+            "op",
+            "fieldCode",
+            "value"
+          ],
+          "additionalProperties": {}
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "in",
+                "not_in"
+              ]
+            },
+            "fieldCode": {
+              "type": "string",
+              "minLength": 1
+            },
+            "subtableCode": {
+              "type": "string",
+              "minLength": 1
+            },
+            "value": {
+              "type": "array",
+              "items": {
+                "type": [
+                  "string",
+                  "number",
+                  "boolean"
+                ]
+              }
+            }
+          },
+          "required": [
+            "op",
+            "fieldCode",
+            "value"
+          ],
+          "additionalProperties": {}
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "is_empty",
+                "is_not_empty"
+              ]
+            },
+            "fieldCode": {
+              "type": "string",
+              "minLength": 1
+            },
+            "subtableCode": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "op",
+            "fieldCode"
+          ],
+          "additionalProperties": {}
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "minLength": 1,
+              "not": {
+                "enum": [
+                  "and",
+                  "or",
+                  "not",
+                  "eq",
+                  "neq",
+                  "lt",
+                  "lte",
+                  "gt",
+                  "gte",
+                  "contains",
+                  "not_contains",
+                  "in",
+                  "not_in",
+                  "is_empty",
+                  "is_not_empty"
+                ]
+              }
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "additionalProperties": {}
+        }
+      ]
+    },
+    "RelationKeyRef": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "record_id"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": {}
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "field"
+            },
+            "fieldCode": {
+              "type": "string",
+              "minLength": 1
+            },
+            "subtableCode": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "kind",
+            "fieldCode"
+          ],
+          "additionalProperties": {}
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "minLength": 1,
+              "not": {
+                "enum": [
+                  "record_id",
+                  "field"
+                ]
+              }
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": {}
+        }
+      ]
+    }
+  }
+}

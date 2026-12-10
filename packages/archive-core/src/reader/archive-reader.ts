@@ -1,0 +1,809 @@
+import {
+  ARCHIVE_ROOT_FILES,
+  type ArchiveChecksumsFile,
+  ArchiveChecksumsFileSchema,
+  type ArchiveCollectionManifestEntry,
+  type ArchiveManifest,
+  ArchiveManifestSchema,
+  type ArchiveRelation,
+  ArchiveRelationsFileSchema,
+  assertCompatibleFormatVersion,
+  assertNoCaseInsensitivePathCollision,
+  assertSafeArchivePath,
+  assertSafeArchiveSegment,
+  getArchiveCollectionDir,
+  getArchiveCollectionFilePaths,
+  isLegacyCollectionsArchive,
+  isReservedSignaturePath,
+  MAX_SIGNATURE_FILE_BYTES,
+  MAX_SIGNATURE_FILES,
+  type NormalizedCollectionSchemaFile,
+  NormalizedCollectionSchemaFileSchema,
+  type NormalizedLayoutFile,
+  NormalizedLayoutFileSchema,
+  type NormalizedViewsFile,
+  NormalizedViewsFileSchema,
+} from '@herita/archive-format';
+import { decodeUtf8, sha256Hex } from '../crypto/checksum.ts';
+import type { ArchiveSource } from '../source/archive-source.ts';
+import { CollectionSqliteReader, type StoredAttachment } from '../sqlite/sqlite-reader.ts';
+import { loadLegacyCollectionsArchive } from './legacy-v1-collections-loader.ts';
+import {
+  getLegacyAppDir,
+  isLegacyAppsManifest,
+  loadLegacyAppsArchive,
+} from './legacy-v1-loader.ts';
+
+export type ArchiveFormatVariant = 'v1' | 'legacy-v1-apps' | 'legacy-v1-collections';
+
+export class ArchiveLoadError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ArchiveLoadError';
+  }
+}
+
+export class ArchiveIntegrityError extends Error {
+  readonly report: ArchiveVerificationReport;
+
+  constructor(message: string, report: ArchiveVerificationReport) {
+    super(message);
+    this.name = 'ArchiveIntegrityError';
+    this.report = report;
+  }
+}
+
+export type ChecksumMismatch = {
+  path: string;
+  reason: 'sha256_mismatch' | 'size_mismatch' | 'missing_file';
+  expectedSha256?: string;
+  actualSha256?: string;
+  expectedBytes?: number;
+  actualBytes?: number;
+};
+
+export type ArchiveVerificationStatus = 'valid' | 'tampered' | 'incomplete';
+
+export type ArchiveVerificationReport = {
+  scope: 'startup' | 'full';
+  status: ArchiveVerificationStatus;
+  verifiedCount: number;
+  totalTrackedCount: number;
+  mismatches: ChecksumMismatch[];
+  unlistedPaths: string[];
+  /** `signatures/checksums.json.<ext>` 規約に一致する外部署名・タイムスタンプ証跡パス一覧 */
+  signaturePaths: string[];
+};
+
+const classifyUntrackedPaths = (
+  source: ArchiveSource,
+  checksums: ArchiveChecksumsFile
+): { unlistedPaths: string[]; signaturePaths: string[] } => {
+  const unlistedPaths: string[] = [];
+  const signaturePaths: string[] = [];
+  for (const p of source.listPaths()) {
+    if (p === ARCHIVE_ROOT_FILES.checksums || checksums.entries[p]) continue;
+    const entryInfo = source.getEntryInfo(p);
+    if (
+      isReservedSignaturePath(p) &&
+      signaturePaths.length < MAX_SIGNATURE_FILES &&
+      entryInfo !== null &&
+      entryInfo.size >= 0 &&
+      entryInfo.size <= MAX_SIGNATURE_FILE_BYTES
+    ) {
+      signaturePaths.push(p);
+    } else {
+      unlistedPaths.push(p);
+    }
+  }
+  return { unlistedPaths, signaturePaths };
+};
+
+export type LoadedArchiveCollection = {
+  manifest: ArchiveCollectionManifestEntry;
+  schema: NormalizedCollectionSchemaFile;
+  reader: CollectionSqliteReader;
+  layout?: NormalizedLayoutFile;
+  views?: NormalizedViewsFile;
+  artifacts: Record<string, string>;
+};
+
+export type ReadAttachmentResult = {
+  attachment: StoredAttachment;
+  bytes: Uint8Array;
+  verified: boolean;
+  actualSha256: string;
+  expectedSha256: string | null;
+  mismatchReason: string | null;
+};
+
+export type ReadArtifactResult = {
+  key: string;
+  archivePath: string;
+  bytes: Uint8Array;
+  verified: boolean;
+  actualSha256: string;
+  expectedSha256: string | null;
+  mismatchReason: string | null;
+};
+
+export type OpenArchiveOptions = {
+  /** true の場合、起動時チェックサム不一致で例外を投げる */
+  throwOnChecksumMismatch?: boolean;
+  overrideWasmBinary?: Uint8Array;
+};
+
+const readJsonEntry = async (
+  source: ArchiveSource,
+  path: string
+): Promise<{ rawBytes: Uint8Array; data: unknown }> => {
+  if (!source.hasEntry(path)) {
+    throw new ArchiveLoadError(`Required archive file is missing: ${path}`);
+  }
+  const rawBytes = await source.readBytes(path);
+  try {
+    const text = decodeUtf8(rawBytes);
+    return { rawBytes, data: JSON.parse(text) };
+  } catch (error) {
+    throw new ArchiveLoadError(
+      `Failed to parse JSON "${path}": ${error instanceof Error ? error.message : String(error)}`
+    );
+  }
+};
+
+const readAndVerifyOptionalParsedJson = async <T>(
+  source: ArchiveSource,
+  path: string,
+  checksums: ArchiveChecksumsFile,
+  mismatches: ChecksumMismatch[],
+  checkBytes: (path: string, bytes: Uint8Array) => Promise<void>,
+  parser: { safeParse: (input: unknown) => { success: true; data: T } | { success: false } }
+): Promise<T | undefined> => {
+  if (!source.hasEntry(path)) {
+    const expected = checksums.entries[path];
+    if (expected) {
+      mismatches.push({
+        path,
+        reason: 'missing_file',
+        expectedSha256: expected.sha256,
+        expectedBytes: expected.bytes,
+      });
+    }
+    return undefined;
+  }
+  const rawBytes = await source.readBytes(path);
+  await checkBytes(path, rawBytes);
+  try {
+    const parsedJson: unknown = JSON.parse(decodeUtf8(rawBytes));
+    const result = parser.safeParse(parsedJson);
+    return result.success ? result.data : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+const verifyBytesAgainstChecksums = async (
+  checksums: ArchiveChecksumsFile,
+  path: string,
+  bytes: Uint8Array
+): Promise<ChecksumMismatch | null> => {
+  const expected = checksums.entries[path];
+  if (!expected) {
+    return null;
+  }
+  if (bytes.byteLength !== expected.bytes) {
+    return {
+      path,
+      reason: 'size_mismatch',
+      expectedBytes: expected.bytes,
+      actualBytes: bytes.byteLength,
+      expectedSha256: expected.sha256,
+    };
+  }
+  const actualSha256 = await sha256Hex(bytes);
+  if (actualSha256 !== expected.sha256) {
+    return {
+      path,
+      reason: 'sha256_mismatch',
+      expectedSha256: expected.sha256,
+      actualSha256,
+      expectedBytes: expected.bytes,
+      actualBytes: bytes.byteLength,
+    };
+  }
+  return null;
+};
+
+/**
+ * 読み込んだ Herita アーカイブのハンドル。
+ * コレクションごとの SQLite リーダー・メタデータ・添付/成果物オンデマンド検証・全件整合性チェックを提供する。
+ */
+export class OpenedArchive {
+  readonly source: ArchiveSource;
+  readonly formatVariant: ArchiveFormatVariant;
+  readonly manifest: ArchiveManifest;
+  readonly relations: readonly ArchiveRelation[];
+  readonly checksums: ArchiveChecksumsFile;
+  readonly startupVerification: ArchiveVerificationReport;
+  readonly #collections = new Map<string, LoadedArchiveCollection>();
+  readonly #collectionOrder: string[];
+  #closed = false;
+
+  private constructor(params: {
+    source: ArchiveSource;
+    formatVariant: ArchiveFormatVariant;
+    manifest: ArchiveManifest;
+    relations: readonly ArchiveRelation[];
+    checksums: ArchiveChecksumsFile;
+    startupVerification: ArchiveVerificationReport;
+    collections: LoadedArchiveCollection[];
+  }) {
+    this.source = params.source;
+    this.formatVariant = params.formatVariant;
+    this.manifest = params.manifest;
+    this.relations = params.relations;
+    this.checksums = params.checksums;
+    this.startupVerification = params.startupVerification;
+    this.#collectionOrder = params.collections.map((c) => c.manifest.archiveCollectionId);
+    for (const col of params.collections) {
+      this.#collections.set(col.manifest.archiveCollectionId, col);
+    }
+  }
+
+  static async open(
+    source: ArchiveSource,
+    options: OpenArchiveOptions = {}
+  ): Promise<OpenedArchive> {
+    // 0. 大文字・小文字衝突を含めた全パスの安全性を事前検証
+    assertNoCaseInsensitivePathCollision(source.listPaths());
+
+    // 1. manifest.json のバージョンチェックを最優先で実行（未知メジャーバージョンを安全に拒否）
+    const manifestEntry = await readJsonEntry(source, ARCHIVE_ROOT_FILES.manifest);
+    const rawManifestObj = manifestEntry.data as Record<string, unknown> | null;
+    if (!rawManifestObj || typeof rawManifestObj !== 'object') {
+      throw new ArchiveLoadError('manifest.json must be a JSON object.');
+    }
+    if (typeof rawManifestObj.formatVersion !== 'string') {
+      throw new ArchiveLoadError('manifest.json is missing formatVersion.');
+    }
+    assertCompatibleFormatVersion(rawManifestObj.formatVersion);
+
+    // 2. relations.json & checksums.json を読み込み、形式種別（正本 v1 / 旧 apps/ / 中間 collections/）を判別
+    const relationsEntry = await readJsonEntry(source, ARCHIVE_ROOT_FILES.relations);
+    const checksumsEntry = await readJsonEntry(source, ARCHIVE_ROOT_FILES.checksums);
+    const checksums = ArchiveChecksumsFileSchema.parse(checksumsEntry.data);
+
+    const isLegacyApps = isLegacyAppsManifest(rawManifestObj);
+    const isLegacyCollections =
+      !isLegacyApps && isLegacyCollectionsArchive(rawManifestObj, relationsEntry.data);
+    const formatVariant: ArchiveFormatVariant = isLegacyApps
+      ? 'legacy-v1-apps'
+      : isLegacyCollections
+        ? 'legacy-v1-collections'
+        : 'v1';
+
+    const mismatches: ChecksumMismatch[] = [];
+    let verifiedCount = 0;
+    const verifiedPaths = new Set<string>();
+
+    const checkBytes = async (path: string, bytes: Uint8Array) => {
+      if (!checksums.entries[path] || verifiedPaths.has(path)) return;
+      verifiedPaths.add(path);
+      const mismatch = await verifyBytesAgainstChecksums(checksums, path, bytes);
+      if (mismatch) {
+        mismatches.push(mismatch);
+      } else {
+        verifiedCount++;
+      }
+    };
+
+    await checkBytes(ARCHIVE_ROOT_FILES.manifest, manifestEntry.rawBytes);
+    await checkBytes(ARCHIVE_ROOT_FILES.relations, relationsEntry.rawBytes);
+
+    if (source.hasEntry(ARCHIVE_ROOT_FILES.readme)) {
+      const readmeBytes = await source.readBytes(ARCHIVE_ROOT_FILES.readme);
+      await checkBytes(ARCHIVE_ROOT_FILES.readme, readmeBytes);
+    } else if (checksums.entries[ARCHIVE_ROOT_FILES.readme]) {
+      const expected = checksums.entries[ARCHIVE_ROOT_FILES.readme];
+      mismatches.push({
+        path: ARCHIVE_ROOT_FILES.readme,
+        reason: 'missing_file',
+        expectedSha256: expected?.sha256,
+        expectedBytes: expected?.bytes,
+      });
+    }
+
+    let manifest: ArchiveManifest;
+    let relations: ArchiveRelation[];
+    let loadedCollections: LoadedArchiveCollection[];
+
+    if (isLegacyApps) {
+      const legacy = await loadLegacyAppsArchive({
+        source,
+        rawManifest: manifestEntry.data,
+        rawRelations: relationsEntry.data,
+        checksums,
+        mismatches,
+        checkBytes,
+        options,
+        createLoadError: (msg) => new ArchiveLoadError(msg),
+      });
+      manifest = legacy.manifest;
+      relations = legacy.relations;
+      loadedCollections = legacy.collections;
+    } else if (isLegacyCollections) {
+      const legacy = await loadLegacyCollectionsArchive({
+        source,
+        rawManifest: manifestEntry.data,
+        rawRelations: relationsEntry.data,
+        checksums,
+        mismatches,
+        checkBytes,
+        options,
+        createLoadError: (msg) => new ArchiveLoadError(msg),
+      });
+      manifest = legacy.manifest;
+      relations = legacy.relations;
+      loadedCollections = legacy.collections;
+    } else {
+      manifest = ArchiveManifestSchema.parse(manifestEntry.data);
+      const relationsFile = ArchiveRelationsFileSchema.parse(relationsEntry.data);
+      relations = relationsFile.relations;
+
+      // 3. 各コレクションの schema.json / source-schema.json / layout.json / views.json / artifacts / records.sqlite を読み込み・検証
+      loadedCollections = [];
+      const seenCollectionIds = new Set<string>();
+      try {
+        for (const colManifest of manifest.collections) {
+          assertSafeArchiveSegment(colManifest.archiveCollectionId);
+          if (seenCollectionIds.has(colManifest.archiveCollectionId)) {
+            throw new ArchiveLoadError(
+              `Duplicate archiveCollectionId in manifest.json: ${colManifest.archiveCollectionId}`
+            );
+          }
+          seenCollectionIds.add(colManifest.archiveCollectionId);
+
+          const paths = getArchiveCollectionFilePaths(colManifest.archiveCollectionId);
+          assertSafeArchivePath(paths.schema);
+          assertSafeArchivePath(paths.recordsSqlite);
+
+          const schemaEntry = await readJsonEntry(source, paths.schema);
+          await checkBytes(paths.schema, schemaEntry.rawBytes);
+          const schema = NormalizedCollectionSchemaFileSchema.parse(schemaEntry.data);
+
+          if (source.hasEntry(paths.sourceSchema)) {
+            const sourceSchemaBytes = await source.readBytes(paths.sourceSchema);
+            await checkBytes(paths.sourceSchema, sourceSchemaBytes);
+          } else if (checksums.entries[paths.sourceSchema]) {
+            const expected = checksums.entries[paths.sourceSchema];
+            mismatches.push({
+              path: paths.sourceSchema,
+              reason: 'missing_file',
+              expectedSha256: expected?.sha256,
+              expectedBytes: expected?.bytes,
+            });
+          }
+
+          const layout = await readAndVerifyOptionalParsedJson(
+            source,
+            paths.layout,
+            checksums,
+            mismatches,
+            checkBytes,
+            NormalizedLayoutFileSchema
+          );
+          const views = await readAndVerifyOptionalParsedJson(
+            source,
+            paths.views,
+            checksums,
+            mismatches,
+            checkBytes,
+            NormalizedViewsFileSchema
+          );
+
+          // manifest に宣言された追加成果物（artifacts/ 配下）のパス検証とチェックサム検証を SQLite 展開前に実施
+          const colDirPrefix = `${getArchiveCollectionDir(colManifest.archiveCollectionId)}/`;
+          for (const artifactPath of Object.values(colManifest.artifacts)) {
+            const safeArtPath = assertSafeArchivePath(artifactPath);
+            if (!safeArtPath.startsWith(colDirPrefix)) {
+              throw new ArchiveLoadError(
+                `Artifact path "${safeArtPath}" is outside collection directory "${colDirPrefix}".`
+              );
+            }
+            if (safeArtPath === paths.layout || safeArtPath === paths.views) continue;
+            if (source.hasEntry(safeArtPath)) {
+              const artBytes = await source.readBytes(safeArtPath);
+              await checkBytes(safeArtPath, artBytes);
+            } else if (checksums.entries[safeArtPath]) {
+              const expected = checksums.entries[safeArtPath];
+              mismatches.push({
+                path: safeArtPath,
+                reason: 'missing_file',
+                expectedSha256: expected?.sha256,
+                expectedBytes: expected?.bytes,
+              });
+            }
+          }
+
+          if (!source.hasEntry(paths.recordsSqlite)) {
+            throw new ArchiveLoadError(
+              `Missing SQLite database for collection ${colManifest.archiveCollectionId}`
+            );
+          }
+          const sqliteBytes = await source.readBytes(paths.recordsSqlite);
+          await checkBytes(paths.recordsSqlite, sqliteBytes);
+
+          const reader = await CollectionSqliteReader.open(sqliteBytes, {
+            overrideWasmBinary: options.overrideWasmBinary,
+          });
+
+          loadedCollections.push({
+            manifest: colManifest,
+            schema,
+            reader,
+            ...(layout !== undefined ? { layout } : {}),
+            ...(views !== undefined ? { views } : {}),
+            artifacts: { ...colManifest.artifacts },
+          });
+        }
+      } catch (error) {
+        for (const col of loadedCollections) {
+          col.reader.close();
+        }
+        throw error;
+      }
+    }
+
+    // 未登録ファイル検出（checksums.json 自体と規約内 signatures/checksums.json.<ext> は対象外）
+    const { unlistedPaths, signaturePaths } = classifyUntrackedPaths(source, checksums);
+
+    const totalTrackedCount = Object.keys(checksums.entries).length;
+    const status: ArchiveVerificationStatus =
+      mismatches.length > 0 ? 'tampered' : unlistedPaths.length > 0 ? 'incomplete' : 'valid';
+
+    const startupVerification: ArchiveVerificationReport = {
+      scope: 'startup',
+      status,
+      verifiedCount,
+      totalTrackedCount,
+      mismatches,
+      unlistedPaths,
+      signaturePaths,
+    };
+
+    if (options.throwOnChecksumMismatch && mismatches.length > 0) {
+      for (const col of loadedCollections) {
+        col.reader.close();
+      }
+      throw new ArchiveIntegrityError(
+        `Archive checksum verification failed (${mismatches.length} mismatch(es)).`,
+        startupVerification
+      );
+    }
+
+    return new OpenedArchive({
+      source,
+      formatVariant,
+      manifest,
+      relations,
+      checksums,
+      startupVerification,
+      collections: loadedCollections,
+    });
+  }
+
+  getCollections(): LoadedArchiveCollection[] {
+    return this.#collectionOrder
+      .map((id) => this.#collections.get(id))
+      .filter((col): col is LoadedArchiveCollection => col !== undefined);
+  }
+
+  getCollection(archiveCollectionId: string): LoadedArchiveCollection | undefined {
+    return this.#collections.get(archiveCollectionId);
+  }
+
+  getRootCollection(): LoadedArchiveCollection | undefined {
+    if (this.manifest.rootArchiveCollectionId) {
+      const root = this.#collections.get(this.manifest.rootArchiveCollectionId);
+      if (root) return root;
+    }
+    return this.getCollections()[0];
+  }
+
+  getCollectionDir(archiveCollectionId: string): string {
+    return this.formatVariant === 'legacy-v1-apps'
+      ? getLegacyAppDir(archiveCollectionId)
+      : getArchiveCollectionDir(archiveCollectionId);
+  }
+
+  getRelationsForCollection(archiveCollectionId: string): ArchiveRelation[] {
+    return this.relations.filter((r) => r.source.archiveCollectionId === archiveCollectionId);
+  }
+
+  /**
+   * 添付ファイルをオンデマンド読み込みし、SHA-256 を検証して返す。
+   */
+  async readAttachment(
+    archiveCollectionId: string,
+    attachment: StoredAttachment
+  ): Promise<ReadAttachmentResult> {
+    if (this.#closed) {
+      throw new Error('Archive is already closed.');
+    }
+    if (!this.#collections.has(archiveCollectionId)) {
+      throw new ArchiveLoadError(`Unknown archiveCollectionId: ${archiveCollectionId}`);
+    }
+    if (!attachment.archivePath) {
+      throw new ArchiveLoadError(
+        `Attachment "${attachment.originalName}" is not stored in archive (status: ${attachment.status}).`
+      );
+    }
+
+    const safeAttachmentPath = assertSafeArchivePath(attachment.archivePath);
+    const expectedPrefix = `${this.getCollectionDir(archiveCollectionId)}/attachments/`;
+    if (!safeAttachmentPath.startsWith(expectedPrefix)) {
+      throw new ArchiveLoadError(
+        `Attachment path "${safeAttachmentPath}" is outside collection attachments directory "${expectedPrefix}".`
+      );
+    }
+    if (!this.source.hasEntry(safeAttachmentPath)) {
+      throw new ArchiveLoadError(`Attachment file missing from archive: ${safeAttachmentPath}`);
+    }
+
+    const bytes = await this.source.readBytes(safeAttachmentPath);
+    const actualSha256 = await sha256Hex(bytes);
+
+    const checksumEntry = this.checksums.entries[safeAttachmentPath];
+    const expectedSha256 = checksumEntry?.sha256 ?? attachment.sha256 ?? null;
+
+    let verified = true;
+    let mismatchReason: string | null = null;
+
+    if (!checksumEntry && !attachment.sha256) {
+      verified = false;
+      mismatchReason = 'チェックサムが記録されていないため整合性を検証できません';
+    } else if (checksumEntry && bytes.byteLength !== checksumEntry.bytes) {
+      verified = false;
+      mismatchReason = `サイズ不一致（期待: ${checksumEntry.bytes} bytes, 実際: ${bytes.byteLength} bytes）`;
+    } else if (expectedSha256 && actualSha256 !== expectedSha256) {
+      verified = false;
+      mismatchReason = 'SHA-256 ハッシュ不一致（ファイルが改変・破損している可能性があります）';
+    } else if (attachment.sha256 && actualSha256 !== attachment.sha256) {
+      verified = false;
+      mismatchReason = 'SQLite 記録の SHA-256 と一致しません';
+    }
+
+    return {
+      attachment,
+      bytes,
+      verified,
+      actualSha256,
+      expectedSha256,
+      mismatchReason,
+    };
+  }
+
+  /**
+   * コレクションの任意成果物（`artifacts/` 配下等）を SHA-256 検証付きで読み込む。
+   */
+  async readArtifact(
+    archiveCollectionId: string,
+    artifactKey: string
+  ): Promise<ReadArtifactResult> {
+    if (this.#closed) {
+      throw new Error('Archive is already closed.');
+    }
+    const collection = this.#collections.get(archiveCollectionId);
+    if (!collection) {
+      throw new ArchiveLoadError(`Unknown archiveCollectionId: ${archiveCollectionId}`);
+    }
+    const artifactPath = collection.artifacts[artifactKey];
+    if (!artifactPath) {
+      throw new ArchiveLoadError(
+        `Artifact "${artifactKey}" is not registered for collection ${archiveCollectionId}.`
+      );
+    }
+
+    const safePath = assertSafeArchivePath(artifactPath);
+    const expectedPrefix = `${this.getCollectionDir(archiveCollectionId)}/`;
+    if (!safePath.startsWith(expectedPrefix)) {
+      throw new ArchiveLoadError(
+        `Artifact path "${safePath}" is outside collection directory "${expectedPrefix}".`
+      );
+    }
+    if (!this.source.hasEntry(safePath)) {
+      throw new ArchiveLoadError(`Artifact file missing from archive: ${safePath}`);
+    }
+
+    const bytes = await this.source.readBytes(safePath);
+    const actualSha256 = await sha256Hex(bytes);
+    const checksumEntry = this.checksums.entries[safePath];
+    const expectedSha256 = checksumEntry?.sha256 ?? null;
+
+    let verified = true;
+    let mismatchReason: string | null = null;
+    if (!checksumEntry) {
+      verified = false;
+      mismatchReason = 'チェックサムが記録されていないため整合性を検証できません';
+    } else if (bytes.byteLength !== checksumEntry.bytes) {
+      verified = false;
+      mismatchReason = `サイズ不一致（期待: ${checksumEntry.bytes} bytes, 実際: ${bytes.byteLength} bytes）`;
+    } else if (actualSha256 !== checksumEntry.sha256) {
+      verified = false;
+      mismatchReason = 'SHA-256 ハッシュ不一致（ファイルが改変・破損している可能性があります）';
+    }
+
+    return {
+      key: artifactKey,
+      archivePath: safePath,
+      bytes,
+      verified,
+      actualSha256,
+      expectedSha256,
+      mismatchReason,
+    };
+  }
+
+  /**
+   * `checksums.json` に記録された全エントリ（全添付ファイル含む）の SHA-256 を一括検証する。
+   */
+  async verifyAllEntries(options?: {
+    onProgress?: (info: { done: number; total: number; currentPath: string }) => void;
+    signal?: AbortSignal;
+  }): Promise<ArchiveVerificationReport> {
+    if (this.#closed) {
+      throw new Error('Archive is already closed.');
+    }
+
+    const trackedPaths = Object.keys(this.checksums.entries);
+    const mismatches: ChecksumMismatch[] = [];
+    let verifiedCount = 0;
+
+    for (let i = 0; i < trackedPaths.length; i++) {
+      if (options?.signal?.aborted) {
+        throw new DOMException('Verification aborted', 'AbortError');
+      }
+      const path = trackedPaths[i]!;
+      options?.onProgress?.({ done: i, total: trackedPaths.length, currentPath: path });
+
+      if (!this.source.hasEntry(path)) {
+        const expected = this.checksums.entries[path];
+        mismatches.push({
+          path,
+          reason: 'missing_file',
+          expectedSha256: expected?.sha256,
+          expectedBytes: expected?.bytes,
+        });
+        continue;
+      }
+
+      const bytes = await this.source.readBytes(path);
+      const mismatch = await verifyBytesAgainstChecksums(this.checksums, path, bytes);
+      if (mismatch) {
+        mismatches.push(mismatch);
+      } else {
+        verifiedCount++;
+      }
+    }
+
+    options?.onProgress?.({
+      done: trackedPaths.length,
+      total: trackedPaths.length,
+      currentPath: '',
+    });
+
+    const { unlistedPaths, signaturePaths } = classifyUntrackedPaths(this.source, this.checksums);
+
+    const status: ArchiveVerificationStatus =
+      mismatches.length > 0 ? 'tampered' : unlistedPaths.length > 0 ? 'incomplete' : 'valid';
+
+    return {
+      scope: 'full',
+      status,
+      verifiedCount,
+      totalTrackedCount: trackedPaths.length,
+      mismatches,
+      unlistedPaths,
+      signaturePaths,
+    };
+  }
+
+  close(options?: { keepSourceOpen?: boolean }): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    for (const col of this.#collections.values()) {
+      col.reader.close();
+    }
+    if (!options?.keepSourceOpen) {
+      const maybePromise = this.source.close?.();
+      if (maybePromise && typeof (maybePromise as Promise<void>).catch === 'function') {
+        (maybePromise as Promise<void>).catch(() => {});
+      }
+    }
+  }
+
+  async closeAsync(options?: { keepSourceOpen?: boolean }): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    for (const col of this.#collections.values()) {
+      col.reader.close();
+    }
+    if (!options?.keepSourceOpen) {
+      await this.source.close?.();
+    }
+  }
+}
+
+export const openArchive = (
+  source: ArchiveSource,
+  options?: OpenArchiveOptions
+): Promise<OpenedArchive> => OpenedArchive.open(source, options);
+
+/**
+ * SQLite やコレクション本体の展開を行わず、`ArchiveSource` レベルで `checksums.json` の全エントリ
+ * SHA-256 整合性を検証する。`records.sqlite` 自体が破損・改変されている場合でも不一致箇所を正確に報告できる。
+ */
+export const verifyArchiveSource = async (
+  source: ArchiveSource,
+  options?: {
+    onProgress?: (info: { done: number; total: number; currentPath: string }) => void;
+    signal?: AbortSignal;
+  }
+): Promise<ArchiveVerificationReport> => {
+  assertNoCaseInsensitivePathCollision(source.listPaths());
+
+  const checksumsEntry = await readJsonEntry(source, ARCHIVE_ROOT_FILES.checksums);
+  const checksums = ArchiveChecksumsFileSchema.parse(checksumsEntry.data);
+
+  const trackedPaths = Object.keys(checksums.entries);
+  const mismatches: ChecksumMismatch[] = [];
+  let verifiedCount = 0;
+
+  for (let i = 0; i < trackedPaths.length; i++) {
+    if (options?.signal?.aborted) {
+      throw new DOMException('Verification aborted', 'AbortError');
+    }
+    const path = trackedPaths[i]!;
+    options?.onProgress?.({ done: i, total: trackedPaths.length, currentPath: path });
+
+    if (!source.hasEntry(path)) {
+      const expected = checksums.entries[path];
+      mismatches.push({
+        path,
+        reason: 'missing_file',
+        expectedSha256: expected?.sha256,
+        expectedBytes: expected?.bytes,
+      });
+      continue;
+    }
+
+    const bytes = await source.readBytes(path);
+    const mismatch = await verifyBytesAgainstChecksums(checksums, path, bytes);
+    if (mismatch) {
+      mismatches.push(mismatch);
+    } else {
+      verifiedCount++;
+    }
+  }
+
+  options?.onProgress?.({
+    done: trackedPaths.length,
+    total: trackedPaths.length,
+    currentPath: '',
+  });
+
+  const { unlistedPaths, signaturePaths } = classifyUntrackedPaths(source, checksums);
+
+  const status: ArchiveVerificationStatus =
+    mismatches.length > 0 ? 'tampered' : unlistedPaths.length > 0 ? 'incomplete' : 'valid';
+
+  return {
+    scope: 'full',
+    status,
+    verifiedCount,
+    totalTrackedCount: trackedPaths.length,
+    mismatches,
+    unlistedPaths,
+    signaturePaths,
+  };
+};

@@ -1,0 +1,21 @@
+{
+  "name": "herita アーカイブビューアー",
+  "short_name": "herita",
+  "description": "業務データを元のシステムから独立して検索・閲覧できる読み取り専用ビューアー",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#f5f7fb",
+  "theme_color": "#0a5dd2",
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}
