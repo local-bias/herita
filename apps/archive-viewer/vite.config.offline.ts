@@ -8,7 +8,7 @@ import { viteSingleFile } from 'vite-plugin-singlefile';
 const THIRD_PARTY_LICENSES_TEXT = readFileSync(
   resolve(__dirname, '../../THIRD_PARTY_LICENSES.md'),
   'utf8'
-).replaceAll('--', '- -');
+).replace(/--+/g, (match) => match.split('').join(' '));
 
 const INLINE_FAVICON_DATA_URI =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23ffffff'/%3E%3Ccircle cx='22' cy='22' r='11' fill='none' stroke='%230a5dd2' stroke-width='6'/%3E%3Ccircle cx='42' cy='22' r='11' fill='none' stroke='%230a5dd2' stroke-width='6'/%3E%3Crect x='26' y='37' width='12' height='18' fill='%2316202b'/%3E%3C/svg%3E";
@@ -37,7 +37,7 @@ export default defineConfig({
             '</head>',
             `    <link rel="icon" href="${INLINE_FAVICON_DATA_URI}" />\n  </head>`
           )
-          .replace('</html>', `<!--\n${THIRD_PARTY_LICENSES_TEXT}\n-->\n</html>`);
+          .replace('</html>', () => `<!--\n${THIRD_PARTY_LICENSES_TEXT}\n-->\n</html>`);
       },
     },
   ],

@@ -7,6 +7,14 @@
 /downloads/*
   Content-Disposition: attachment
 
+/downloads/herita-viewer
+  ! Content-Disposition
+  Content-Disposition: attachment; filename="herita-viewer.html"
+
+/downloads/herita-viewer.html
+  ! Content-Disposition
+  Content-Disposition: attachment; filename="herita-viewer.html"
+
 /schemas/*
   Access-Control-Allow-Origin: *
   Cache-Control: public, max-age=3600
