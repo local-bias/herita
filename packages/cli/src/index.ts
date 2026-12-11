@@ -1,4 +1,17 @@
-import { lstat, mkdir, readdir, readlink, realpath, stat, writeFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
+import {
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readlink,
+  realpath,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import {
@@ -126,31 +139,65 @@ const resolveCanonicalPathForCheck = async (targetPath: string): Promise<string>
 };
 
 /**
- * 展開形式ディレクトリ配下に、指定された `(dev, ino)` と同一実体のファイル（ハードリンク）が存在するか調べる。
+ * 展開形式ディレクトリ配下の全ディレクトリ inode 集合と、任意の対象ファイル inode が含まれるかを調べる。
+ * `DT_UNKNOWN` を返すファイルシステム（XFS ftype=0 / NFS / FUSE 等）でも正しく判定するため `lstat` を使用する。
  */
-const directoryContainsFileInode = async (
+const scanDirectoryTreeInodes = async (
   dirPath: string,
-  targetDev: number,
-  targetIno: number
-): Promise<boolean> => {
+  targetFileInode: { dev: number; ino: number } | null
+): Promise<{ dirInodes: Set<string>; matchesTargetFile: boolean }> => {
+  const dirInodes = new Set<string>();
+  const rootStat = await lstat(dirPath).catch(() => null);
+  if (rootStat?.isDirectory()) {
+    dirInodes.add(`${rootStat.dev}:${rootStat.ino}`);
+  }
   const stack: string[] = [dirPath];
+  let matchesTargetFile = false;
   while (stack.length > 0) {
     const currentDir = stack.pop()!;
-    const entries = await readdir(currentDir, { withFileTypes: true }).catch(() => null);
-    if (!entries) continue;
-    for (const entry of entries) {
-      const fullPath = join(currentDir, entry.name);
-      if (entry.isDirectory()) {
+    const names = await readdir(currentDir).catch(() => null);
+    if (!names) continue;
+    for (const name of names) {
+      const fullPath = join(currentDir, name);
+      const entryStat = await lstat(fullPath).catch(() => null);
+      if (!entryStat) continue;
+      if (entryStat.isDirectory()) {
+        dirInodes.add(`${entryStat.dev}:${entryStat.ino}`);
         stack.push(fullPath);
-      } else if (entry.isFile()) {
-        const fileStat = await lstat(fullPath).catch(() => null);
-        if (fileStat && fileStat.dev === targetDev && fileStat.ino === targetIno) {
-          return true;
-        }
+      } else if (
+        targetFileInode !== null &&
+        entryStat.isFile() &&
+        entryStat.dev === targetFileInode.dev &&
+        entryStat.ino === targetFileInode.ino
+      ) {
+        matchesTargetFile = true;
       }
     }
   }
-  return false;
+  return { dirInodes, matchesTargetFile };
+};
+
+/**
+ * 出力先パスの実在する親ディレクトリおよびその祖先に、入力アーカイブのディレクトリ inode（bind mount 等を含む）と
+ * 一致するディレクトリが含まれていないか調べる。
+ */
+const hasAncestorMatchingDirInodes = async (
+  candidatePath: string,
+  inputDirInodes: ReadonlySet<string>
+): Promise<boolean> => {
+  if (inputDirInodes.size === 0) return false;
+  let probe = dirname(candidatePath);
+  for (;;) {
+    const probeStat = await stat(probe).catch(() => null);
+    if (probeStat?.isDirectory() && inputDirInodes.has(`${probeStat.dev}:${probeStat.ino}`)) {
+      return true;
+    }
+    const parent = dirname(probe);
+    if (parent === probe) {
+      return false;
+    }
+    probe = parent;
+  }
 };
 
 const isSameOrInsidePath = (basePath: string, candidatePath: string): boolean => {
@@ -159,9 +206,16 @@ const isSameOrInsidePath = (basePath: string, candidatePath: string): boolean =>
 };
 
 /**
- * 出力先が入力アーカイブ自身、または展開形式アーカイブ内のパスと重なっていないことを検証する。
+ * 出力先が入力アーカイブ自身、または展開形式アーカイブ内のパスと重なっていないことを検証し、正規化済みパスを返す。
  */
-const assertSafeOutputPath = async (inputArg: string, outArg: string): Promise<void> => {
+const assertSafeOutputPath = async (
+  inputArg: string,
+  outArg: string
+): Promise<{
+  canonicalInput: string;
+  canonicalOut: string;
+  inStat: Awaited<ReturnType<typeof stat>> | null;
+}> => {
   const inputPath = resolve(inputArg);
   const outPath = resolve(outArg);
   if (isSameOrInsidePath(inputPath, outPath)) {
@@ -179,27 +233,109 @@ const assertSafeOutputPath = async (inputArg: string, outArg: string): Promise<v
     );
   }
   const [inStat, outStat] = await Promise.all([
-    stat(inputPath).catch(() => null),
-    stat(outPath).catch(() => null),
+    stat(canonicalInput).catch(() => null),
+    stat(canonicalOut).catch(() => null),
   ]);
-  if (inStat !== null && outStat !== null) {
-    if (inStat.dev === outStat.dev && inStat.ino === outStat.ino) {
+  if (
+    inStat !== null &&
+    outStat !== null &&
+    inStat.dev === outStat.dev &&
+    inStat.ino === outStat.ino
+  ) {
+    throw new CliUsageError(
+      '入力元と出力先が同一のファイル実体を指しています。別の出力先を指定してください。'
+    );
+  }
+  if (inStat?.isDirectory()) {
+    const targetFileInode = outStat?.isFile() ? { dev: outStat.dev, ino: outStat.ino } : null;
+    const { dirInodes, matchesTargetFile } = await scanDirectoryTreeInodes(
+      canonicalInput,
+      targetFileInode
+    );
+    if (matchesTargetFile) {
       throw new CliUsageError(
-        '入力元と出力先が同一のファイル実体を指しています。別の出力先を指定してください。'
+        '出力先が入力アーカイブ内部のファイルと同一の実体（ハードリンクまたはマウント先を含む）を指しています。別の出力先を指定してください。'
       );
     }
-    if (
-      inStat.isDirectory() &&
-      outStat.isFile() &&
-      outStat.nlink > 1 &&
-      inStat.dev === outStat.dev &&
-      (await directoryContainsFileInode(canonicalInput, outStat.dev, outStat.ino))
-    ) {
+    if (await hasAncestorMatchingDirInodes(canonicalOut, dirInodes)) {
       throw new CliUsageError(
-        '出力先が入力アーカイブ内部のファイルへのハードリンクを指しています。別の出力先を指定してください。'
+        '出力先が入力アーカイブ内部のディレクトリ（別マウント先を含む）を指しています。別の出力先を指定してください。'
       );
     }
   }
+  return { canonicalInput, canonicalOut, inStat };
+};
+
+/**
+ * 入力アーカイブとの重複・上書きを防ぎつつ、検証済みの出力先へ安全にファイルを書き出す。
+ * 通常ファイルは同一ディレクトリの一時ファイルへ O_CREAT|O_EXCL|O_NOFOLLOW で書き出し、
+ * 直前再検証のうえ rename で差し替えることで既存 inode（並行作成されたハードリンク等）の上書きを防ぐ。
+ */
+const writeOutputFileSafely = async (
+  inputArg: string,
+  outArg: string,
+  data: string | Uint8Array
+): Promise<string> => {
+  const checked = await assertSafeOutputPath(inputArg, outArg);
+  await mkdir(dirname(checked.canonicalOut), { recursive: true });
+  const realParent = await realpath(dirname(checked.canonicalOut));
+  const finalPath = join(realParent, basename(checked.canonicalOut));
+  const rechecked = await assertSafeOutputPath(inputArg, finalPath);
+
+  const existingStat = await stat(finalPath).catch(() => null);
+  if (existingStat !== null && !existingStat.isFile()) {
+    if (existingStat.isDirectory()) {
+      throw new CliUsageError(`出力先がディレクトリを指しています: ${finalPath}`);
+    }
+    const fh = await open(finalPath, fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW);
+    try {
+      const fdStat = await fh.stat();
+      if (fdStat.isFile() || fdStat.isDirectory()) {
+        throw new CliUsageError(
+          '出力先の種類が検証後に変化したため書き込みを中断しました。別の出力先を指定してください。'
+        );
+      }
+      if (
+        rechecked.inStat !== null &&
+        fdStat.dev === rechecked.inStat.dev &&
+        fdStat.ino === rechecked.inStat.ino
+      ) {
+        throw new CliUsageError(
+          '入力元と出力先が同一のファイル実体を指しています。別の出力先を指定してください。'
+        );
+      }
+      await fh.writeFile(data, typeof data === 'string' ? 'utf8' : undefined);
+    } finally {
+      await fh.close();
+    }
+    return finalPath;
+  }
+
+  const tmpPath = join(
+    realParent,
+    `.herita-out-${process.pid}-${Date.now()}-${randomBytes(6).toString('hex')}.tmp`
+  );
+  const fh = await open(
+    tmpPath,
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
+    0o666
+  );
+  let renamed = false;
+  try {
+    try {
+      await fh.writeFile(data, typeof data === 'string' ? 'utf8' : undefined);
+    } finally {
+      await fh.close();
+    }
+    await assertSafeOutputPath(inputArg, finalPath);
+    await rename(tmpPath, finalPath);
+    renamed = true;
+  } finally {
+    if (!renamed) {
+      await rm(tmpPath, { force: true }).catch(() => {});
+    }
+  }
+  return finalPath;
 };
 
 const formatAccessScope = (scope: CollectionAccessScope): string => {
@@ -623,9 +759,7 @@ const handleExport = async (args: string[], io: CliIo): Promise<number> => {
         : exportRecordsToJson(records, { mode: jsonMode });
 
     if (parsed.values.out) {
-      const outPath = resolve(parsed.values.out);
-      await mkdir(dirname(outPath), { recursive: true });
-      await writeFile(outPath, output, 'utf8');
+      const outPath = await writeOutputFileSafely(targetPath, parsed.values.out, output);
       io.stderr(
         `${collection.manifest.name} から ${records.length} 件を ${outPath} へ出力しました (${format.toUpperCase()})。\n`
       );
@@ -690,15 +824,14 @@ const handleMigrate = async (args: string[], io: CliIo): Promise<number> => {
     );
   }
 
-  await mkdir(dirname(outPath), { recursive: true });
-  await writeFile(outPath, migrated.bundle.zipBytes);
+  const writtenPath = await writeOutputFileSafely(inputPath, outPath, migrated.bundle.zipBytes);
 
   if (parsed.values.json) {
     io.stdout(
       `${JSON.stringify(
         {
           inputPath,
-          outputPath: outPath,
+          outputPath: writtenPath,
           sourceFormatVariant: migrated.sourceFormatVariant,
           sourceVerification: migrated.sourceVerification,
           outputVerification,
@@ -717,7 +850,7 @@ const handleMigrate = async (args: string[], io: CliIo): Promise<number> => {
     .map(([from, to]) => `${from}→${to}`)
     .join(', ');
   io.stdout(
-    `アーカイブを現行 v${ARCHIVE_FORMAT_VERSION} 形式へ移行しました: ${outPath} (${migrated.bundle.manifest.collections.length}コレクション [${mapped}], ${migrated.bundle.zipBytes.byteLength} bytes, 元形式: ${migrated.sourceFormatVariant}, 検証: ${outputVerification.status})\n`
+    `アーカイブを現行 v${ARCHIVE_FORMAT_VERSION} 形式へ移行しました: ${writtenPath} (${migrated.bundle.manifest.collections.length}コレクション [${mapped}], ${migrated.bundle.zipBytes.byteLength} bytes, 元形式: ${migrated.sourceFormatVariant}, 検証: ${outputVerification.status})\n`
   );
   return 0;
 };
