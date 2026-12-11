@@ -121,14 +121,20 @@ jobs:
             case "$(basename "$tgz")" in
               herita-archive-core-*.tgz)
                 tar -tzf "$tgz" | grep -qx 'package/THIRD_PARTY_LICENSES.md'
+                tar -tzf "$tgz" | grep -qx 'package/dist/node.js'
+                tar -tzf "$tgz" | grep -qx 'package/dist/node.d.ts'
+                tar -tzf "$tgz" | grep -qx 'package/dist/adapters/kintone.js'
+                tar -tzf "$tgz" | grep -qx 'package/dist/adapters/kintone.d.ts'
                 ;;
             esac
             if tar -xOf "$tgz" package/package.json | grep -q 'workspace:'; then
               echo "Unresolved workspace: reference in $tgz package.json"
               exit 1
             fi
-            if tar -xOf "$tgz" package/dist/index.js | grep -qE 'workspace:|@herita/test-fixtures'; then
-              echo "Unexpected workspace or private fixture reference in $tgz dist/index.js"
-              exit 1
-            fi
+            while IFS= read -r js_entry; do
+              if tar -xOf "$tgz" "$js_entry" | grep -qE 'workspace:|@herita/test-fixtures'; then
+                echo "Unexpected workspace or private fixture reference in $tgz ($js_entry)"
+                exit 1
+              fi
+            done < <(tar -tzf "$tgz" | grep -E '^package/dist/.*\.js$')
           done

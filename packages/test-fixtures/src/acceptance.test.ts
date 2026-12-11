@@ -1,5 +1,6 @@
 import {
   ArchiveIntegrityError,
+  type DiscoveredAttachmentRef,
   decodeUtf8,
   encodeUtf8,
   MemoryArchiveSource,
@@ -9,6 +10,12 @@ import {
   verifyArchiveSource,
   ZipArchiveSource,
 } from '@herita/archive-core';
+import {
+  convertKintoneRecordToCanonical,
+  type KintoneRawRecord,
+  mapKintoneFieldType,
+  parseKintoneFilterToRelationFilter,
+} from '@herita/archive-core/adapters/kintone';
 import {
   ARCHIVE_FORMAT_ID,
   type ArchiveRelation,
@@ -815,5 +822,19 @@ describe('MVP acceptance scenarios (Plan Section 11)', () => {
     expect(subMsMigrated.bundle.manifest.collections[0]!.finishedAt).toBe(
       '2026-01-10T09:02:00.333444Z'
     );
+  });
+
+  it('resolves @herita/archive-core/adapters/kintone subpath export and public DiscoveredAttachmentRef type', () => {
+    const raw: KintoneRawRecord = {
+      $id: { type: '__ID__', value: '42' },
+      title: { type: 'SINGLE_LINE_TEXT', value: 'サブパス経由の変換' },
+    };
+    const canonical = convertKintoneRecordToCanonical(raw);
+    expect(canonical.recordId).toBe('42');
+    expect(canonical.fields.title).toBe('サブパス経由の変換');
+    expect(mapKintoneFieldType('SINGLE_LINE_TEXT')).toBe('text');
+    expect(parseKintoneFilterToRelationFilter('title = "A"').sourceFilter?.dialect).toBe('kintone');
+    const attRef: DiscoveredAttachmentRef | null = null;
+    expect(attRef).toBeNull();
   });
 });

@@ -6,7 +6,11 @@ const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 
 };
 
 export default defineConfig({
-  entry: ['src/index.ts', 'src/node.ts'],
+  entry: {
+    index: 'src/index.ts',
+    node: 'src/node.ts',
+    'adapters/kintone': 'src/adapters/kintone.ts',
+  },
   format: ['esm'],
   target: 'es2023',
   splitting: true,

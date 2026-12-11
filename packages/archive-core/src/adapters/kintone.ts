@@ -18,8 +18,17 @@ import {
   parseKintoneSortToRelationSort,
 } from './kintone-query.ts';
 
-export * from './kintone-query.ts';
-export * from './kintone-schema.ts';
+export {
+  parseKintoneFilterToRelationFilter,
+  parseKintoneSortToRelationSort,
+} from './kintone-query.ts';
+export {
+  convertKintoneFormFieldsToNormalized,
+  KINTONE_RECORD_ID_FIELD,
+  type KintoneFieldTypeOptions,
+  type KintoneNormalizedSchemaFields,
+  mapKintoneFieldType,
+} from './kintone-schema.ts';
 
 export type KintoneRawFieldValue = {
   type: string;

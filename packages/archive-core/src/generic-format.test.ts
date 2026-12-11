@@ -9,6 +9,14 @@ import {
 } from '@herita/archive-format';
 import { describe, expect, it } from 'vitest';
 import {
+  convertKintoneCommentsToCanonical,
+  convertKintoneFormFieldsToNormalized,
+  convertKintoneRecordToCanonical,
+  convertKintoneViewsToNormalized,
+  mapKintoneFieldType,
+  parseKintoneFilterToRelationFilter,
+} from './adapters/kintone.ts';
+import {
   type ArchiveCollectionBuildInput,
   ArchiveLoadError,
   type ArchiveSource,
@@ -16,10 +24,6 @@ import {
   buildArchiveBundle,
   buildRecordsSqlite,
   CollectionSqliteReader,
-  convertKintoneCommentsToCanonical,
-  convertKintoneFormFieldsToNormalized,
-  convertKintoneRecordToCanonical,
-  convertKintoneViewsToNormalized,
   DirectoryHandleArchiveSource,
   encodeJson,
   encodeUtf8,
@@ -28,10 +32,8 @@ import {
   loadSqlite3,
   MalformedSqliteError,
   MemoryArchiveSource,
-  mapKintoneFieldType,
   migrateArchive,
   openArchive,
-  parseKintoneFilterToRelationFilter,
   type StoredRecord,
   sha256Hex,
   verifyArchiveSource,

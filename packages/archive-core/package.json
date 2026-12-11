@@ -4,6 +4,7 @@
   "description": "Herita archive reader, writer, verifier, SQLite query engine, and CSV/JSON re-exporter.",
   "license": "MIT",
   "type": "module",
+  "sideEffects": false,
   "keywords": [
     "herita",
     "archive",
@@ -40,6 +41,10 @@
     "./node": {
       "types": "./dist/node.d.ts",
       "default": "./dist/node.js"
+    },
+    "./adapters/kintone": {
+      "types": "./dist/adapters/kintone.d.ts",
+      "default": "./dist/adapters/kintone.js"
     }
   },
   "scripts": {

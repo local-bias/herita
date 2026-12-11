@@ -8,11 +8,26 @@ import {
 } from '@herita/archive-format';
 import { describe, expect, it } from 'vitest';
 import archiveCorePkg from '../package.json' with { type: 'json' };
+import * as kintoneAdapter from './adapters/kintone.ts';
+import {
+  convertKintoneRecordToCanonical,
+  type KintoneFieldTypeOptions,
+  type KintoneNormalizedSchemaFields,
+  type KintoneRawFieldValue,
+  type KintoneRawRecord,
+  parseKintoneFilterToRelationFilter,
+} from './adapters/kintone.ts';
+import { sha256HexFallback } from './crypto/checksum.ts';
+import * as coreRoot from './index.ts';
 import {
   ArchiveIntegrityError,
   buildArchiveBundle,
-  convertKintoneRecordToCanonical,
   createBytesSliceSource,
+  type KintoneFieldTypeOptions as DeprecatedKintoneFieldTypeOptions,
+  type KintoneNormalizedSchemaFields as DeprecatedKintoneNormalizedSchemaFields,
+  type KintoneRawFieldValue as DeprecatedKintoneRawFieldValue,
+  type KintoneRawRecord as DeprecatedKintoneRawRecord,
+  type DiscoveredAttachmentRef,
   encodeUtf8,
   exportRecordsToCsv,
   exportRecordsToJson,
@@ -20,10 +35,8 @@ import {
   MalformedSqliteError,
   MemoryArchiveSource,
   openArchive,
-  parseKintoneFilterToRelationFilter,
   RandomAccessZipReader,
   sha256Hex,
-  sha256HexFallback,
   ZipArchiveSource,
   ZipFormatError,
   ZipSecurityError,
@@ -654,5 +667,68 @@ describe('archive-core round-trip, search, verification, and export', () => {
     const installed = require('@sqlite.org/sqlite-wasm/package.json') as { version: string };
     expect(installed.version).toBe(SQLITE_WASM_VERSION);
     expect(archiveCorePkg.dependencies['@sqlite.org/sqlite-wasm']).toBe(SQLITE_WASM_VERSION);
+  });
+
+  it('exposes kintone adapter via subpath export, keeps 1.x root aliases in sync, and hides internal helpers', () => {
+    // package.json に ./adapters/kintone サブパス公開が定義されていること
+    expect(archiveCorePkg.exports['./adapters/kintone']).toEqual({
+      types: './dist/adapters/kintone.d.ts',
+      default: './dist/adapters/kintone.js',
+    });
+
+    // kintone アダプターの全ランタイム export が 1.x 非推奨ルートエイリアスと同一参照であること
+    const expectedAdapterExports = [
+      'KINTONE_RECORD_ID_FIELD',
+      'mapKintoneFieldType',
+      'convertKintoneFormFieldsToNormalized',
+      'convertKintoneRecordToCanonical',
+      'convertKintoneCommentsToCanonical',
+      'extractKintoneGroupLabels',
+      'convertKintoneLayoutToNormalized',
+      'convertKintoneViewsToNormalized',
+      'parseKintoneFilterToRelationFilter',
+      'parseKintoneSortToRelationSort',
+    ] as const;
+    const adapterEntries = new Map<string, unknown>(Object.entries(kintoneAdapter));
+    const rootEntries = new Map<string, unknown>(Object.entries(coreRoot));
+    expect([...adapterEntries.keys()].sort()).toEqual([...expectedAdapterExports].sort());
+    for (const key of expectedAdapterExports) {
+      expect(rootEntries.get(key)).toBe(adapterEntries.get(key));
+    }
+
+    // 内部ヘルパーが汎用コアのルート公開 API に漏れていないこと
+    for (const internalHelper of [
+      'sha256HexFallback',
+      'decodeBase64ToBytes',
+      'gunzipBytes',
+      'extractRecordForSqlite',
+      'collectAttachmentRefsFromRecords',
+    ]) {
+      expect(rootEntries.has(internalHelper)).toBe(false);
+    }
+
+    // 公開型（サブパス・1.x 非推奨エイリアス・ArchiveCollectionBuildInput の参照型）の型整合性確認
+    const typeCheck: {
+      opt: KintoneFieldTypeOptions;
+      optCompat: DeprecatedKintoneFieldTypeOptions;
+      schema: KintoneNormalizedSchemaFields;
+      schemaCompat: DeprecatedKintoneNormalizedSchemaFields;
+      val: KintoneRawFieldValue;
+      valCompat: DeprecatedKintoneRawFieldValue;
+      rec: KintoneRawRecord;
+      recCompat: DeprecatedKintoneRawRecord;
+      attRef: DiscoveredAttachmentRef | null;
+    } = {
+      opt: { format: 'DATE', protocol: 'WEB' },
+      optCompat: { format: 'DATE', protocol: 'WEB' },
+      schema: { fields: [], displayKeyFieldCode: null },
+      schemaCompat: { fields: [], displayKeyFieldCode: null },
+      val: { type: 'SINGLE_LINE_TEXT', value: 'x' },
+      valCompat: { type: 'SINGLE_LINE_TEXT', value: 'x' },
+      rec: { title: { type: 'SINGLE_LINE_TEXT', value: 'x' } },
+      recCompat: { title: { type: 'SINGLE_LINE_TEXT', value: 'x' } },
+      attRef: null,
+    };
+    expect(typeCheck.rec.title?.value).toBe('x');
   });
 });

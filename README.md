@@ -30,7 +30,7 @@
 | パッケージ | 役割 |
 | --- | --- |
 | [`@herita/archive-format`](./packages/archive-format) | 正本仕様（v1.1.0）：Zod スキーマ・JSON Schema 生成・SQLite DDL・パス安全性ルール |
-| [`@herita/archive-core`](./packages/archive-core) | 読取（ZIP / フォルダ / Node 直読）・書込・移行・SHA-256 検証・SQLite 検索・CSV/JSON 再出力 |
+| [`@herita/archive-core`](./packages/archive-core) | 読取（ZIP / フォルダ / Node 直読）・書込・移行・SHA-256 検証・SQLite 検索・CSV/JSON 再出力（kintone 変換は `@herita/archive-core/adapters/kintone`） |
 | [`@herita/relation-engine`](./packages/relation-engine) | 汎用参照・ルックアップ照合・構造化フィルター AST 評価器 |
 | [`@herita/cli`](./packages/cli) | オフライン検証・概要表示・検索・再出力・移行・サンプル生成 CLI（`herita`） |
 | [`@herita/mcp`](./packages/mcp) | ローカル・読み取り専用・単一ユーザー MCP サーバー（`herita-mcp`） |
