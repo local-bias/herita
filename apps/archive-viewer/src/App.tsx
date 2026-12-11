@@ -70,6 +70,12 @@ export const App = () => {
   const archiveRef = useRef<OpenedArchive | null>(null);
   const verifyAbortRef = useRef<AbortController | null>(null);
   const [fullVerification, setFullVerification] = useState<ArchiveVerificationReport | null>(null);
+  const [isVerifying, setIsVerifying] = useState(false);
+  const [verificationProgress, setVerificationProgress] = useState<{
+    done: number;
+    total: number;
+    currentPath: string;
+  } | null>(null);
   const [view, setView] = useState<ActiveView>({ kind: 'overview' });
   const [history, setHistory] = useState<ActiveView[]>([]);
   const [isLoading, setIsLoading] = useState(false);
@@ -86,32 +92,41 @@ export const App = () => {
     attachment: StoredAttachment;
   } | null>(null);
 
-  const loadOpenedArchive = useCallback((opened: OpenedArchive) => {
+  const abortFullVerification = useCallback(() => {
     verifyAbortRef.current?.abort();
     verifyAbortRef.current = null;
-    const previous = archiveRef.current;
-    archiveRef.current = opened;
-    if (previous && previous !== opened) {
-      previous.close();
-    }
-    setArchive(opened);
-    setFullVerification(null);
-    isMigratingRef.current = false;
-    setIsMigrating(false);
-    setMigrationSuccess(null);
-    setMigrationError(null);
-    setHistory([]);
-    setLauncherError(null);
-    const rootCollection = opened.getRootCollection();
-    if (rootCollection) {
-      setView({
-        kind: 'list',
-        archiveCollectionId: rootCollection.manifest.archiveCollectionId,
-      });
-    } else {
-      setView({ kind: 'overview' });
-    }
+    setIsVerifying(false);
+    setVerificationProgress(null);
   }, []);
+
+  const loadOpenedArchive = useCallback(
+    (opened: OpenedArchive) => {
+      abortFullVerification();
+      const previous = archiveRef.current;
+      archiveRef.current = opened;
+      if (previous && previous !== opened) {
+        previous.close();
+      }
+      setArchive(opened);
+      setFullVerification(null);
+      isMigratingRef.current = false;
+      setIsMigrating(false);
+      setMigrationSuccess(null);
+      setMigrationError(null);
+      setHistory([]);
+      setLauncherError(null);
+      const rootCollection = opened.getRootCollection();
+      if (rootCollection) {
+        setView({
+          kind: 'list',
+          archiveCollectionId: rootCollection.manifest.archiveCollectionId,
+        });
+      } else {
+        setView({ kind: 'overview' });
+      }
+    },
+    [abortFullVerification]
+  );
 
   useEffect(() => {
     return () => {
@@ -214,17 +229,59 @@ export const App = () => {
     }
   };
 
-  const handleFullVerificationComplete = useCallback(
-    (targetArchive: OpenedArchive, report: ArchiveVerificationReport) => {
-      if (archiveRef.current !== targetArchive) return;
-      setFullVerification(report);
-    },
-    []
-  );
+  const handleRunFullVerify = useCallback(async () => {
+    const targetArchive = archiveRef.current;
+    if (!targetArchive) return;
+    verifyAbortRef.current?.abort();
+    const controller = new AbortController();
+    verifyAbortRef.current = controller;
+    setIsVerifying(true);
+    setVerificationProgress({
+      done: 0,
+      total: targetArchive.startupVerification.totalTrackedCount,
+      currentPath: '',
+    });
+    try {
+      const result = await targetArchive.verifyAllEntries({
+        signal: controller.signal,
+        onProgress: (p) => {
+          if (
+            !controller.signal.aborted &&
+            verifyAbortRef.current === controller &&
+            archiveRef.current === targetArchive
+          ) {
+            setVerificationProgress(p);
+          }
+        },
+      });
+      if (
+        controller.signal.aborted ||
+        verifyAbortRef.current !== controller ||
+        archiveRef.current !== targetArchive
+      ) {
+        return;
+      }
+      setFullVerification(result);
+    } catch (error) {
+      if (
+        !controller.signal.aborted &&
+        verifyAbortRef.current === controller &&
+        archiveRef.current === targetArchive &&
+        !(error instanceof DOMException && error.name === 'AbortError')
+      ) {
+        console.error(error);
+      }
+    } finally {
+      if (verifyAbortRef.current === controller) {
+        verifyAbortRef.current = null;
+        setIsVerifying(false);
+        setVerificationProgress(null);
+      }
+    }
+  }, []);
 
   const handleCloseArchive = () => {
-    verifyAbortRef.current?.abort();
-    verifyAbortRef.current = null;
+    abortFullVerification();
     archiveRef.current?.close();
     archiveRef.current = null;
     setArchive(null);
@@ -554,8 +611,10 @@ export const App = () => {
             <ArchiveOverview
               archive={archive}
               fullVerification={fullVerification}
-              verifyAbortRef={verifyAbortRef}
-              onFullVerificationComplete={handleFullVerificationComplete}
+              isVerifying={isVerifying}
+              verificationProgress={verificationProgress}
+              onRunFullVerify={handleRunFullVerify}
+              onCancelFullVerify={abortFullVerification}
               onSelectCollection={(archiveCollectionId) => {
                 setHistory([]);
                 setView({ kind: 'list', archiveCollectionId });

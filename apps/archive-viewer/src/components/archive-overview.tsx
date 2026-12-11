@@ -9,7 +9,7 @@ import {
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react';
-import { type MutableRefObject, useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo } from 'react';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert.tsx';
 import { Badge } from '@/components/ui/badge.tsx';
 import { Button } from '@/components/ui/button.tsx';
@@ -34,8 +34,10 @@ import { MESSAGES } from '@/lib/messages.ts';
 export const ArchiveOverview = ({
   archive,
   fullVerification,
-  verifyAbortRef,
-  onFullVerificationComplete,
+  isVerifying,
+  verificationProgress,
+  onRunFullVerify,
+  onCancelFullVerify,
   onSelectCollection,
   isMigrating,
   migrationSuccess,
@@ -44,26 +46,16 @@ export const ArchiveOverview = ({
 }: {
   archive: OpenedArchive;
   fullVerification: ArchiveVerificationReport | null;
-  verifyAbortRef?: MutableRefObject<AbortController | null>;
-  onFullVerificationComplete: (
-    targetArchive: OpenedArchive,
-    report: ArchiveVerificationReport
-  ) => void;
+  isVerifying: boolean;
+  verificationProgress: { done: number; total: number; currentPath: string } | null;
+  onRunFullVerify: () => void;
+  onCancelFullVerify: () => void;
   onSelectCollection: (archiveCollectionId: string) => void;
   isMigrating: boolean;
   migrationSuccess: BrowserMigrationSuccess | null;
   migrationError: BrowserMigrationError | null;
   onMigrateArchive: () => void;
 }) => {
-  const [verifying, setVerifying] = useState(false);
-  const [progress, setProgress] = useState<{
-    done: number;
-    total: number;
-    currentPath: string;
-  } | null>(null);
-  const localAbortRef = useRef<AbortController | null>(null);
-  const abortRef = verifyAbortRef ?? localAbortRef;
-
   const report = fullVerification ?? archive.startupVerification;
   const { manifest } = archive;
   const isLegacyArchive = archive.formatVariant !== 'v1';
@@ -77,49 +69,6 @@ export const ArchiveOverview = ({
   );
   const isLargeArchive = estimatedSizeBytes >= BROWSER_MIGRATION_LARGE_BYTES_THRESHOLD;
   const canMigrateInBrowser = isLegacyArchive && report.status === 'valid';
-
-  useEffect(() => {
-    setVerifying(false);
-    setProgress(null);
-    return () => {
-      abortRef.current?.abort();
-      abortRef.current = null;
-    };
-  }, [archive, abortRef]);
-
-  const handleRunFullVerify = async () => {
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-    const targetArchive = archive;
-    setVerifying(true);
-    setProgress({ done: 0, total: report.totalTrackedCount, currentPath: '' });
-    try {
-      const result = await targetArchive.verifyAllEntries({
-        signal: controller.signal,
-        onProgress: (p) => {
-          if (!controller.signal.aborted && abortRef.current === controller) {
-            setProgress(p);
-          }
-        },
-      });
-      if (controller.signal.aborted || abortRef.current !== controller) return;
-      onFullVerificationComplete(targetArchive, result);
-    } catch (error) {
-      if (
-        !controller.signal.aborted &&
-        abortRef.current === controller &&
-        !(error instanceof DOMException && error.name === 'AbortError')
-      ) {
-        console.error(error);
-      }
-    } finally {
-      if (abortRef.current === controller) {
-        setVerifying(false);
-        abortRef.current = null;
-      }
-    }
-  };
 
   return (
     <div className="flex flex-col gap-8">
@@ -137,12 +86,12 @@ export const ArchiveOverview = ({
           </>
         }
         actions={
-          verifying ? (
-            <Button variant="outline" size="sm" onClick={() => abortRef.current?.abort()}>
+          isVerifying ? (
+            <Button variant="outline" size="sm" onClick={onCancelFullVerify}>
               検証を中断
             </Button>
           ) : (
-            <Button variant="outline" size="sm" onClick={handleRunFullVerify}>
+            <Button variant="outline" size="sm" onClick={onRunFullVerify}>
               <ShieldCheck data-icon="inline-start" />
               {MESSAGES.verification.runFullCheck}
             </Button>
@@ -213,11 +162,12 @@ export const ArchiveOverview = ({
                 </span>
               </div>
             ) : null}
-            {verifying && progress ? (
+            {isVerifying && verificationProgress ? (
               <div className="mt-2 flex items-center gap-2">
                 <Loader2 className="size-4 animate-spin" />
                 <span className="tabular-nums">
-                  検証中 ({progress.done} / {progress.total}): {progress.currentPath}
+                  検証中 ({verificationProgress.done} / {verificationProgress.total}):{' '}
+                  {verificationProgress.currentPath}
                 </span>
               </div>
             ) : null}
