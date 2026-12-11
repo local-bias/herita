@@ -1,4 +1,5 @@
 import {
+  ARCHIVE_FORMAT_ID,
   ARCHIVE_ROOT_FILES,
   type ArchiveChecksumsFile,
   ArchiveChecksumsFileSchema,
@@ -15,6 +16,8 @@ import {
   getArchiveCollectionFilePaths,
   isLegacyCollectionsArchive,
   isReservedSignaturePath,
+  LegacyCollectionsManifestSchema,
+  LegacyManifestSchema,
   MAX_SIGNATURE_FILE_BYTES,
   MAX_SIGNATURE_FILES,
   type NormalizedCollectionSchemaFile,
@@ -73,6 +76,101 @@ export type ArchiveVerificationReport = {
   unlistedPaths: string[];
   /** `signatures/checksums.json.<ext>` 規約に一致する外部署名・タイムスタンプ証跡パス一覧 */
   signaturePaths: string[];
+};
+
+const collectRequiredPathsFromManifest = (
+  manifest: {
+    collections: ReadonlyArray<{ archiveCollectionId: string; artifacts: Record<string, string> }>;
+  },
+  formatVariant: ArchiveFormatVariant
+): string[] => {
+  const required: string[] = [ARCHIVE_ROOT_FILES.manifest, ARCHIVE_ROOT_FILES.relations];
+  const seenCollectionIds = new Set<string>();
+  for (const col of manifest.collections) {
+    assertSafeArchiveSegment(col.archiveCollectionId);
+    if (seenCollectionIds.has(col.archiveCollectionId)) {
+      throw new ArchiveLoadError(
+        `Duplicate archiveCollectionId in manifest.json: ${col.archiveCollectionId}`
+      );
+    }
+    seenCollectionIds.add(col.archiveCollectionId);
+    if (formatVariant === 'legacy-v1-apps') {
+      const dir = getLegacyAppDir(col.archiveCollectionId);
+      required.push(assertSafeArchivePath(`${dir}/schema.json`));
+      required.push(assertSafeArchivePath(`${dir}/records.sqlite`));
+    } else {
+      const paths = getArchiveCollectionFilePaths(col.archiveCollectionId);
+      required.push(assertSafeArchivePath(paths.schema));
+      required.push(assertSafeArchivePath(paths.recordsSqlite));
+      const colDirPrefix = `${getArchiveCollectionDir(col.archiveCollectionId)}/`;
+      for (const artifactPath of Object.values(col.artifacts)) {
+        const safeArtPath = assertSafeArchivePath(artifactPath);
+        if (!safeArtPath.startsWith(colDirPrefix)) {
+          throw new ArchiveLoadError(
+            `Artifact path "${safeArtPath}" is outside collection directory "${colDirPrefix}".`
+          );
+        }
+        required.push(safeArtPath);
+      }
+    }
+  }
+  return required;
+};
+
+const collectRequiredPathsFromRawManifest = (rawManifest: unknown): string[] => {
+  if (!rawManifest || typeof rawManifest !== 'object' || Array.isArray(rawManifest)) {
+    throw new ArchiveLoadError('manifest.json must be a JSON object.');
+  }
+  const rawObj = rawManifest as Record<string, unknown>;
+  if (typeof rawObj.formatVersion !== 'string') {
+    throw new ArchiveLoadError('manifest.json is missing formatVersion.');
+  }
+  assertCompatibleFormatVersion(rawObj.formatVersion);
+
+  if (isLegacyAppsManifest(rawObj)) {
+    const legacy = LegacyManifestSchema.parse(rawObj);
+    const required: string[] = [ARCHIVE_ROOT_FILES.manifest, ARCHIVE_ROOT_FILES.relations];
+    const seenAppIds = new Set<string>();
+    for (const app of legacy.apps) {
+      assertSafeArchiveSegment(app.archiveAppId);
+      if (seenAppIds.has(app.archiveAppId)) {
+        throw new ArchiveLoadError(`Duplicate archiveAppId in manifest.json: ${app.archiveAppId}`);
+      }
+      seenAppIds.add(app.archiveAppId);
+      const dir = getLegacyAppDir(app.archiveAppId);
+      required.push(assertSafeArchivePath(`${dir}/schema.json`));
+      required.push(assertSafeArchivePath(`${dir}/records.sqlite`));
+    }
+    return required;
+  }
+
+  const parsedStrict = ArchiveManifestSchema.safeParse(rawObj);
+  if (parsedStrict.success) {
+    return collectRequiredPathsFromManifest(parsedStrict.data, 'v1');
+  }
+  if (rawObj.format !== ARCHIVE_FORMAT_ID) {
+    const parsedLegacyCols = LegacyCollectionsManifestSchema.safeParse(rawObj);
+    if (parsedLegacyCols.success) {
+      return collectRequiredPathsFromManifest(parsedLegacyCols.data, 'legacy-v1-collections');
+    }
+  }
+  // 元のバリデーションエラーをそのまま送出する
+  ArchiveManifestSchema.parse(rawObj);
+  return [ARCHIVE_ROOT_FILES.manifest, ARCHIVE_ROOT_FILES.relations];
+};
+
+const appendMissingRequiredPaths = (
+  source: ArchiveSource,
+  requiredPaths: readonly string[],
+  mismatches: ChecksumMismatch[]
+): void => {
+  const existingMismatchPaths = new Set(mismatches.map((m) => m.path));
+  for (const path of requiredPaths) {
+    if (!source.hasEntry(path) && !existingMismatchPaths.has(path)) {
+      mismatches.push({ path, reason: 'missing_file' });
+      existingMismatchPaths.add(path);
+    }
+  }
 };
 
 const classifyUntrackedPaths = (
@@ -414,13 +512,14 @@ export class OpenedArchive {
             if (source.hasEntry(safeArtPath)) {
               const artBytes = await source.readBytes(safeArtPath);
               await checkBytes(safeArtPath, artBytes);
-            } else if (checksums.entries[safeArtPath]) {
+            } else {
               const expected = checksums.entries[safeArtPath];
               mismatches.push({
                 path: safeArtPath,
                 reason: 'missing_file',
-                expectedSha256: expected?.sha256,
-                expectedBytes: expected?.bytes,
+                ...(expected
+                  ? { expectedSha256: expected.sha256, expectedBytes: expected.bytes }
+                  : {}),
               });
             }
           }
@@ -453,6 +552,10 @@ export class OpenedArchive {
         throw error;
       }
     }
+
+    // manifest 記載の必須ファイル（layout / views / artifacts 等を含む）が実体と checksums.json の両方から欠落していないか確認
+    const startupRequiredPaths = collectRequiredPathsFromManifest(manifest, formatVariant);
+    appendMissingRequiredPaths(source, startupRequiredPaths, mismatches);
 
     // 未登録ファイル検出（checksums.json 自体と規約内 signatures/checksums.json.<ext> は対象外）
     const { unlistedPaths, signaturePaths } = classifyUntrackedPaths(source, checksums);
@@ -651,6 +754,9 @@ export class OpenedArchive {
     onProgress?: (info: { done: number; total: number; currentPath: string }) => void;
     signal?: AbortSignal;
   }): Promise<ArchiveVerificationReport> {
+    if (options?.signal?.aborted) {
+      throw new DOMException('Verification aborted', 'AbortError');
+    }
     if (this.#closed) {
       throw new Error('Archive is already closed.');
     }
@@ -678,13 +784,32 @@ export class OpenedArchive {
       }
 
       const bytes = await this.source.readBytes(path);
+      if (options?.signal?.aborted) {
+        throw new DOMException('Verification aborted', 'AbortError');
+      }
+      if (this.#closed) {
+        throw new Error('Archive is already closed.');
+      }
       const mismatch = await verifyBytesAgainstChecksums(this.checksums, path, bytes);
+      if (options?.signal?.aborted) {
+        throw new DOMException('Verification aborted', 'AbortError');
+      }
+      if (this.#closed) {
+        throw new Error('Archive is already closed.');
+      }
       if (mismatch) {
         mismatches.push(mismatch);
       } else {
         verifiedCount++;
       }
     }
+
+    if (options?.signal?.aborted) {
+      throw new DOMException('Verification aborted', 'AbortError');
+    }
+
+    const requiredPaths = collectRequiredPathsFromManifest(this.manifest, this.formatVariant);
+    appendMissingRequiredPaths(this.source, requiredPaths, mismatches);
 
     options?.onProgress?.({
       done: trackedPaths.length,
@@ -750,6 +875,9 @@ export const verifyArchiveSource = async (
     signal?: AbortSignal;
   }
 ): Promise<ArchiveVerificationReport> => {
+  if (options?.signal?.aborted) {
+    throw new DOMException('Verification aborted', 'AbortError');
+  }
   assertNoCaseInsensitivePathCollision(source.listPaths());
 
   const checksumsEntry = await readJsonEntry(source, ARCHIVE_ROOT_FILES.checksums);
@@ -778,13 +906,42 @@ export const verifyArchiveSource = async (
     }
 
     const bytes = await source.readBytes(path);
+    if (options?.signal?.aborted) {
+      throw new DOMException('Verification aborted', 'AbortError');
+    }
     const mismatch = await verifyBytesAgainstChecksums(checksums, path, bytes);
+    if (options?.signal?.aborted) {
+      throw new DOMException('Verification aborted', 'AbortError');
+    }
     if (mismatch) {
       mismatches.push(mismatch);
     } else {
       verifiedCount++;
     }
   }
+
+  let requiredPaths: string[] = [ARCHIVE_ROOT_FILES.manifest, ARCHIVE_ROOT_FILES.relations];
+  if (source.hasEntry(ARCHIVE_ROOT_FILES.manifest)) {
+    const manifestAlreadyTampered = mismatches.some((m) => m.path === ARCHIVE_ROOT_FILES.manifest);
+    try {
+      const manifestEntry = await readJsonEntry(source, ARCHIVE_ROOT_FILES.manifest);
+      if (options?.signal?.aborted) {
+        throw new DOMException('Verification aborted', 'AbortError');
+      }
+      requiredPaths = collectRequiredPathsFromRawManifest(manifestEntry.data);
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        throw error;
+      }
+      if (!manifestAlreadyTampered) {
+        throw error;
+      }
+    }
+  }
+  if (options?.signal?.aborted) {
+    throw new DOMException('Verification aborted', 'AbortError');
+  }
+  appendMissingRequiredPaths(source, requiredPaths, mismatches);
 
   options?.onProgress?.({
     done: trackedPaths.length,

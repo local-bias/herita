@@ -89,6 +89,10 @@ export type ArchiveCollectionBuildInput = {
    * 未指定時は従来どおり自動算出したステータスを採用する。
    */
   minimumStatus?: ArchiveScopeStatus;
+  /** コレクションの取得開始日時（移行時など元の取得期間を引き継ぐ場合に指定） */
+  startedAt?: string;
+  /** コレクションの取得終了日時（移行時など元の取得期間を引き継ぐ場合に指定） */
+  finishedAt?: string;
   sourceMeta?: Record<string, unknown>;
   records: readonly CanonicalRecordInput[];
   downloadAttachment?: (ref: DiscoveredAttachmentRef) => Promise<Uint8Array>;
@@ -109,6 +113,10 @@ export type BuildArchiveParams = {
   /** 移行時に元の全体ステータス（`partial` / `failed` 等）を勝手に上位へ昇格させないための下限ステータス */
   minimumStatus?: ArchiveScopeStatus;
   createdAt?: string;
+  /** アーカイブ全体の取得開始日時（移行時など元の取得期間を引き継ぐ場合に指定） */
+  startedAt?: string;
+  /** アーカイブ全体の取得終了日時（移行時など元の取得期間を引き継ぐ場合に指定） */
+  finishedAt?: string;
   timezone?: string;
   locale?: string;
   overrideWasmBinary?: Uint8Array;
@@ -465,7 +473,8 @@ const bindAttachmentIdsToRecords = (
 export const buildArchiveBundle = async (
   params: BuildArchiveParams
 ): Promise<BuiltArchiveBundle> => {
-  const startedAt = params.createdAt ?? new Date().toISOString();
+  const startedAt = params.startedAt ?? params.createdAt ?? new Date().toISOString();
+  const zipEntryTimestamp = params.createdAt ?? startedAt;
   const entriesMap = new Map<string, Uint8Array>();
   const lowerEntryPaths = new Set<string>();
   const zipEntries: ZipStreamEntry[] = [];
@@ -500,13 +509,13 @@ export const buildArchiveBundle = async (
       name: safePath,
       input: bytes,
       size: bytes.byteLength,
-      lastModified: new Date(startedAt),
+      lastModified: new Date(zipEntryTimestamp),
     });
   };
 
   for (const collection of params.collections) {
     assertSafeArchiveSegment(collection.archiveCollectionId);
-    const colStartedAt = params.createdAt ?? new Date().toISOString();
+    const colStartedAt = collection.startedAt ?? params.createdAt ?? new Date().toISOString();
     const paths = getArchiveCollectionFilePaths(collection.archiveCollectionId);
     const colWarnings: string[] = [];
     const selfDescribingPrefix = `コレクション「${collection.name}」(ID:${collection.sourceCollectionId})`;
@@ -736,7 +745,7 @@ export const buildArchiveBundle = async (
       sourceQuery: collection.sourceQuery ?? null,
       includeAttachments: collection.includeAttachments,
       startedAt: colStartedAt,
-      finishedAt: params.createdAt ?? new Date().toISOString(),
+      finishedAt: collection.finishedAt ?? params.createdAt ?? new Date().toISOString(),
       expectedRecordCount,
       exportedRecordCount: collection.records.length,
       attachmentCount: attachmentRefs.length,
@@ -751,7 +760,8 @@ export const buildArchiveBundle = async (
     });
   }
 
-  const finishedAt = params.createdAt ?? new Date().toISOString();
+  const createdAt = params.createdAt ?? new Date().toISOString();
+  const finishedAt = params.finishedAt ?? createdAt;
   let overallStatus: ArchiveScopeStatus = 'complete_for_scope';
   for (const entry of collectionManifests) {
     overallStatus = worstStatus(overallStatus, entry.status);
@@ -763,7 +773,7 @@ export const buildArchiveBundle = async (
     formatVersion: ARCHIVE_FORMAT_VERSION,
     archiveId: params.archiveId,
     generator: params.generator,
-    createdAt: finishedAt,
+    createdAt,
     startedAt,
     finishedAt,
     timezone: params.timezone ?? resolveTimezone(),

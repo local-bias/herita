@@ -2,6 +2,7 @@ import {
   ARCHIVE_FORMAT_VERSION,
   type ArchiveErrorEntry,
   type ArchiveRelation,
+  type AttachmentOwnerKind,
   type CanonicalComment,
   type CanonicalFileRef,
   type CanonicalHistoryEntry,
@@ -222,9 +223,14 @@ export const migrateArchive = async (
         storedRecords.filter((rec) => rec.body !== null).map((rec) => rec.recordId)
       );
 
-      // 添付ファイル参照キューを構築（同名・重複 fileId でも順番どおり 1 対 1 で引き継ぐ）
+      // 添付ファイル参照テーブル（attachmentId 優先＋旧形式向けフォールバックキュー）を構築
       const storedAttachments = col.reader.listAttachments();
       const nonSavedKeys = new Set<string>();
+      const attachmentsById = new Map<
+        string,
+        { att: StoredAttachment; effectiveOwnerKind: AttachmentOwnerKind }
+      >();
+      const consumedAttachmentIds = new Set<string>();
       const attachmentQueues = new Map<string, StoredAttachment[]>();
       const recordLevelAttachments = new Map<string, CanonicalFileRef[]>();
       const bodyLevelAttachments = new Map<string, CanonicalFileRef[]>();
@@ -243,10 +249,11 @@ export const migrateArchive = async (
         if (att.status !== 'saved' && att.status !== 'external' && att.sourceFileId) {
           nonSavedKeys.add(`${att.recordId}\0${att.sourceFileId}`);
         }
-        const effectiveOwnerKind =
+        const effectiveOwnerKind: AttachmentOwnerKind =
           att.ownerKind === 'body' && !recordIdsWithBody.has(att.recordId)
             ? 'record'
             : att.ownerKind;
+        attachmentsById.set(att.attachmentId, { att, effectiveOwnerKind });
         const key = attachmentLookupKey({
           recordId: att.recordId,
           ownerKind: effectiveOwnerKind,
@@ -356,17 +363,53 @@ export const migrateArchive = async (
       });
 
       const downloadAttachment = async (ref: DiscoveredAttachmentRef): Promise<Uint8Array> => {
-        const key = attachmentLookupKey({
-          recordId: ref.recordId,
-          ownerKind: ref.ownerKind,
-          ownerId: ref.ownerId,
-          fieldCode: ref.fieldCode,
-          subtableCode: ref.subtableCode,
-          rowId: ref.rowId,
-          sourceFileId: ref.sourceFileId,
-        });
-        const queue = attachmentQueues.get(key);
-        const att = queue?.shift();
+        let att: StoredAttachment | undefined;
+        if (ref.preassignedAttachmentId) {
+          const entry = attachmentsById.get(ref.preassignedAttachmentId);
+          if (!entry) {
+            throw new Error(
+              `Attachment entry "${ref.preassignedAttachmentId}" not found in source archive (record=${ref.recordId}, file=${ref.originalName})`
+            );
+          }
+          if (consumedAttachmentIds.has(entry.att.attachmentId)) {
+            throw new Error(
+              `Attachment entry "${entry.att.attachmentId}" was already consumed during migration (record=${ref.recordId}, file=${ref.originalName})`
+            );
+          }
+          if (
+            entry.att.recordId !== ref.recordId ||
+            entry.effectiveOwnerKind !== ref.ownerKind ||
+            (entry.att.ownerId ?? null) !== (ref.ownerId ?? null) ||
+            (entry.att.fieldCode ?? null) !== (ref.fieldCode ?? null) ||
+            (entry.att.subtableCode ?? null) !== (ref.subtableCode ?? null) ||
+            (entry.att.rowId ?? null) !== (ref.rowId ?? null)
+          ) {
+            throw new Error(
+              `Attachment entry "${entry.att.attachmentId}" ownership mismatch in source archive (record=${ref.recordId}, file=${ref.originalName})`
+            );
+          }
+          consumedAttachmentIds.add(entry.att.attachmentId);
+          att = entry.att;
+        } else {
+          const key = attachmentLookupKey({
+            recordId: ref.recordId,
+            ownerKind: ref.ownerKind,
+            ownerId: ref.ownerId,
+            fieldCode: ref.fieldCode,
+            subtableCode: ref.subtableCode,
+            rowId: ref.rowId,
+            sourceFileId: ref.sourceFileId,
+          });
+          const queue = attachmentQueues.get(key);
+          while (queue && queue.length > 0) {
+            const candidate = queue.shift()!;
+            if (!consumedAttachmentIds.has(candidate.attachmentId)) {
+              consumedAttachmentIds.add(candidate.attachmentId);
+              att = candidate;
+              break;
+            }
+          }
+        }
         if (!att) {
           throw new Error(
             `Attachment entry not found in source archive (record=${ref.recordId}, file=${ref.originalName})`
@@ -427,6 +470,8 @@ export const migrateArchive = async (
         ...(Object.keys(extraArtifacts).length > 0 ? { artifacts: extraArtifacts } : {}),
         warnings: [...col.manifest.warnings, ...colExtraWarnings],
         minimumStatus: col.manifest.status,
+        startedAt: col.manifest.startedAt,
+        finishedAt: col.manifest.finishedAt,
         ...(col.manifest.sourceMeta ? { sourceMeta: col.manifest.sourceMeta } : {}),
         records: canonicalRecords,
         downloadAttachment,
@@ -535,6 +580,8 @@ export const migrateArchive = async (
       archiveId: opened.manifest.archiveId,
       generator: options.generator ?? DEFAULT_MIGRATOR_GENERATOR,
       createdAt: opened.manifest.createdAt,
+      startedAt: opened.manifest.startedAt,
+      finishedAt: opened.manifest.finishedAt,
       timezone: opened.manifest.timezone,
       ...(opened.manifest.locale ? { locale: opened.manifest.locale } : {}),
       source: {

@@ -16,6 +16,7 @@ import {
   convertKintoneRecordToCanonical,
   convertKintoneViewsToNormalized,
   DirectoryHandleArchiveSource,
+  encodeJson,
   encodeUtf8,
   exportRecordsToCsv,
   exportRecordsToJson,
@@ -23,6 +24,7 @@ import {
   mapKintoneFieldType,
   migrateArchive,
   openArchive,
+  sha256Hex,
   verifyArchiveSource,
   ZipArchiveSource,
 } from './index.ts';
@@ -1443,6 +1445,269 @@ describe('v1.1.0 format extensions (ranges, edge meta, body attachments, externa
         .getCollection('c001')!
         .reader.queryRecords({ filters: [{ fieldCode: 'period', operator: 'is_empty' }] });
       expect(emptyRes.records.map((r) => r.recordId)).toEqual(['1']);
+    } finally {
+      await opened.closeAsync();
+    }
+  });
+
+  it('matches attachments by attachmentId during migration even when same sourceFileId order differs from attachmentId order', async () => {
+    const payloadSecond = encodeUtf8('SECOND-FILE-PAYLOAD-ATT000002');
+    const payloadFirst = encodeUtf8('FIRST-FILE-PAYLOAD-ATT000001');
+    const shaSecond = await sha256Hex(payloadSecond);
+    const shaFirst = await sha256Hex(payloadFirst);
+
+    const built = await buildArchiveBundle({
+      archiveId: 'herita-att-order-test',
+      generator: { name: 'test', version: '1.1.0' },
+      createdAt: '2026-06-01T10:00:00.000Z',
+      startedAt: '2026-06-01T09:50:00.000Z',
+      finishedAt: '2026-06-01T09:59:30.000Z',
+      source: {
+        system: 'generic',
+        sourceSystemId: 'example',
+        origin: 'https://example.invalid',
+        namespace: null,
+        executedBy: { id: 'u1', name: 'Tester' },
+      },
+      rootArchiveCollectionId: 'c001',
+      collections: [
+        {
+          archiveCollectionId: 'c001',
+          sourceCollectionId: 'col-1',
+          name: 'Files',
+          isRoot: true,
+          accessScope: 'full',
+          includeAttachments: true,
+          startedAt: '2026-06-01T09:51:00.000Z',
+          finishedAt: '2026-06-01T09:58:00.000Z',
+          normalizedSchema: {
+            formatVersion: ARCHIVE_FORMAT_VERSION,
+            archiveCollectionId: 'c001',
+            sourceSystem: 'generic',
+            sourceSystemId: 'example',
+            sourceCollectionId: 'col-1',
+            namespace: null,
+            name: 'Files',
+            revision: '1',
+            fields: [
+              { code: 'title', label: 'Title', type: 'text' },
+              { code: 'files', label: 'Files', type: 'file' },
+            ],
+          },
+          records: [
+            {
+              recordId: '1',
+              fields: {
+                title: 'duplicate sourceFileId reversed attachmentId',
+                files: [
+                  {
+                    attachmentId: 'att000002',
+                    sourceFileId: 'dup-file-id',
+                    name: 'first-in-field.txt',
+                    mimeType: 'text/plain',
+                    sizeBytes: payloadSecond.byteLength,
+                  },
+                  {
+                    attachmentId: 'att000001',
+                    sourceFileId: 'dup-file-id',
+                    name: 'second-in-field.txt',
+                    mimeType: 'text/plain',
+                    sizeBytes: payloadFirst.byteLength,
+                  },
+                ] as CanonicalFileRef[],
+              },
+            },
+          ],
+          downloadAttachment: async (ref) => {
+            if (ref.preassignedAttachmentId === 'att000002') return payloadSecond;
+            if (ref.preassignedAttachmentId === 'att000001') return payloadFirst;
+            throw new Error(`Unexpected attachment ref: ${ref.preassignedAttachmentId}`);
+          },
+        },
+      ],
+      relations: [],
+    });
+
+    const sourceZip = await ZipArchiveSource.fromBytes(built.zipBytes, 'orig.herita.zip');
+    const beforeOpened = await openArchive(sourceZip);
+    const beforeShaById = new Map<string, string>();
+    try {
+      for (const att of beforeOpened.getCollection('c001')!.reader.listAttachments()) {
+        const readRes = await beforeOpened.readAttachment('c001', att);
+        expect(readRes.verified).toBe(true);
+        beforeShaById.set(att.attachmentId, readRes.actualSha256);
+      }
+    } finally {
+      await beforeOpened.closeAsync({ keepSourceOpen: true });
+    }
+    expect(beforeShaById.get('att000002')).toBe(shaSecond);
+    expect(beforeShaById.get('att000001')).toBe(shaFirst);
+
+    const migratedAt = '2026-12-11T15:00:00.000Z';
+    const migrated = await migrateArchive(sourceZip, { migratedAt });
+
+    const migratedSource = await ZipArchiveSource.fromBytes(
+      migrated.bundle.zipBytes,
+      'migrated.herita.zip'
+    );
+    expect((await verifyArchiveSource(migratedSource)).status).toBe('valid');
+
+    const afterOpened = await openArchive(migratedSource);
+    try {
+      // 添付IDごとの SHA-256 が移行前後で入れ替わらず一致すること
+      const afterAtts = afterOpened.getCollection('c001')!.reader.listAttachments();
+      expect(afterAtts).toHaveLength(2);
+      for (const att of afterAtts) {
+        const readRes = await afterOpened.readAttachment('c001', att);
+        expect(readRes.verified).toBe(true);
+        expect(readRes.actualSha256).toBe(beforeShaById.get(att.attachmentId));
+      }
+
+      // 元の取得期間（全体・コレクションの startedAt / finishedAt）と createdAt が引き継がれ、移行日時は migratedAt に記録されること
+      expect(afterOpened.manifest.createdAt).toBe('2026-06-01T10:00:00.000Z');
+      expect(afterOpened.manifest.startedAt).toBe('2026-06-01T09:50:00.000Z');
+      expect(afterOpened.manifest.finishedAt).toBe('2026-06-01T09:59:30.000Z');
+      expect(afterOpened.manifest.collections[0]!.startedAt).toBe('2026-06-01T09:51:00.000Z');
+      expect(afterOpened.manifest.collections[0]!.finishedAt).toBe('2026-06-01T09:58:00.000Z');
+      const migratedFrom = afterOpened.manifest.source.sourceMeta?.migratedFrom as
+        | { migratedAt?: string }
+        | undefined;
+      expect(migratedFrom?.migratedAt).toBe(migratedAt);
+    } finally {
+      await afterOpened.closeAsync();
+    }
+  });
+
+  it('detects missing required archive files even when also omitted from checksums.json', async () => {
+    const built = await buildArchiveBundle({
+      archiveId: 'herita-required-files-test',
+      generator: { name: 'test', version: '1.1.0' },
+      createdAt: '2026-06-01T10:00:00.000Z',
+      source: {
+        system: 'generic',
+        sourceSystemId: 'example',
+        origin: 'https://example.invalid',
+        namespace: null,
+        executedBy: { id: 'u1', name: 'Tester' },
+      },
+      rootArchiveCollectionId: 'c001',
+      collections: [
+        {
+          archiveCollectionId: 'c001',
+          sourceCollectionId: 'col-1',
+          name: 'Main',
+          isRoot: true,
+          accessScope: 'full',
+          includeAttachments: false,
+          normalizedSchema: {
+            formatVersion: ARCHIVE_FORMAT_VERSION,
+            archiveCollectionId: 'c001',
+            sourceSystem: 'generic',
+            sourceSystemId: 'example',
+            sourceCollectionId: 'col-1',
+            namespace: null,
+            name: 'Main',
+            revision: '1',
+            fields: [{ code: 'title', label: 'Title', type: 'text' }],
+          },
+          layout: {
+            formatVersion: ARCHIVE_FORMAT_VERSION,
+            archiveCollectionId: 'c001',
+            sections: [{ kind: 'row', fieldCodes: ['title'] }],
+          },
+          records: [{ recordId: '1', fields: { title: 'ok' } }],
+        },
+      ],
+      relations: [],
+    });
+
+    const removeFromArchiveAndChecksums = (targetPath: string) => {
+      const entries = Object.fromEntries(built.entries.entries());
+      const checksums = JSON.parse(new TextDecoder().decode(entries['checksums.json']!)) as {
+        formatVersion: string;
+        algorithm: 'sha256';
+        entries: Record<string, { sha256: string; bytes: number }>;
+      };
+      delete entries[targetPath];
+      delete checksums.entries[targetPath];
+      entries['checksums.json'] = encodeJson(checksums);
+      return new MemoryArchiveSource(entries, `missing-${targetPath}`);
+    };
+
+    for (const reqPath of [
+      'manifest.json',
+      'relations.json',
+      'collections/c001/schema.json',
+      'collections/c001/records.sqlite',
+      'collections/c001/layout.json',
+    ]) {
+      const report = await verifyArchiveSource(removeFromArchiveAndChecksums(reqPath));
+      expect(report.status).toBe('tampered');
+      expect(report.mismatches).toEqual(
+        expect.arrayContaining([expect.objectContaining({ path: reqPath, reason: 'missing_file' })])
+      );
+    }
+
+    // 必須ファイルが実在しても checksums.json から除外されていれば valid にしない
+    const unlistedEntries = Object.fromEntries(built.entries.entries());
+    const checksums = JSON.parse(new TextDecoder().decode(unlistedEntries['checksums.json']!)) as {
+      formatVersion: string;
+      algorithm: 'sha256';
+      entries: Record<string, { sha256: string; bytes: number }>;
+    };
+    delete checksums.entries['collections/c001/records.sqlite'];
+    unlistedEntries['checksums.json'] = encodeJson(checksums);
+    const unlistedReport = await verifyArchiveSource(
+      new MemoryArchiveSource(unlistedEntries, 'unlisted-required')
+    );
+    expect(unlistedReport.status).toBe('incomplete');
+    expect(unlistedReport.unlistedPaths).toContain('collections/c001/records.sqlite');
+
+    // openArchive の startupVerification でも manifest 記載の layout.json の同時欠落を tampered として検知すること
+    const openedMissingLayout = await openArchive(
+      removeFromArchiveAndChecksums('collections/c001/layout.json')
+    );
+    try {
+      expect(openedMissingLayout.startupVerification.status).toBe('tampered');
+      expect(openedMissingLayout.startupVerification.mismatches).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            path: 'collections/c001/layout.json',
+            reason: 'missing_file',
+          }),
+        ])
+      );
+    } finally {
+      await openedMissingLayout.closeAsync();
+    }
+
+    // 呼び出し時点で既に abort 済みの signal を渡した場合も即座に AbortError となること
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(
+      verifyArchiveSource(
+        new MemoryArchiveSource(Object.fromEntries(built.entries.entries()), 'pre-aborted'),
+        { signal: preAborted.signal }
+      )
+    ).rejects.toMatchObject({ name: 'AbortError' });
+
+    // verifyAllEntries が検証途中で abort された場合、結果を返さず AbortError で中断すること
+    const opened = await openArchive(
+      new MemoryArchiveSource(Object.fromEntries(built.entries.entries()), 'abort-test')
+    );
+    try {
+      await expect(opened.verifyAllEntries({ signal: preAborted.signal })).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+      const controller = new AbortController();
+      await expect(
+        opened.verifyAllEntries({
+          signal: controller.signal,
+          onProgress: () => {
+            controller.abort();
+          },
+        })
+      ).rejects.toMatchObject({ name: 'AbortError' });
     } finally {
       await opened.closeAsync();
     }

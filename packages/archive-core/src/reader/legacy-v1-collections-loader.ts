@@ -383,13 +383,12 @@ export const loadLegacyCollectionsArchive = async (params: {
         if (source.hasEntry(safeArtPath)) {
           const artBytes = await source.readBytes(safeArtPath);
           await checkBytes(safeArtPath, artBytes);
-        } else if (checksums.entries[safeArtPath]) {
+        } else {
           const expected = checksums.entries[safeArtPath];
           mismatches.push({
             path: safeArtPath,
             reason: 'missing_file',
-            expectedSha256: expected?.sha256,
-            expectedBytes: expected?.bytes,
+            ...(expected ? { expectedSha256: expected.sha256, expectedBytes: expected.bytes } : {}),
           });
         }
       }
