@@ -114,27 +114,28 @@ jobs:
             pnpm --dir "packages/$pkg" pack --pack-destination /tmp/herita-pack-check
           done
           for tgz in /tmp/herita-pack-check/*.tgz; do
-            tar -tzf "$tgz" | grep -qx 'package/LICENSE'
-            tar -tzf "$tgz" | grep -qx 'package/README.md'
-            tar -tzf "$tgz" | grep -qx 'package/dist/index.js'
-            tar -tzf "$tgz" | grep -qx 'package/dist/index.d.ts'
+            entries="$(tar -tzf "$tgz")"
+            grep -qx 'package/LICENSE' <<<"$entries"
+            grep -qx 'package/README.md' <<<"$entries"
+            grep -qx 'package/dist/index.js' <<<"$entries"
+            grep -qx 'package/dist/index.d.ts' <<<"$entries"
             case "$(basename "$tgz")" in
               herita-archive-core-*.tgz)
-                tar -tzf "$tgz" | grep -qx 'package/THIRD_PARTY_LICENSES.md'
-                tar -tzf "$tgz" | grep -qx 'package/dist/node.js'
-                tar -tzf "$tgz" | grep -qx 'package/dist/node.d.ts'
-                tar -tzf "$tgz" | grep -qx 'package/dist/adapters/kintone.js'
-                tar -tzf "$tgz" | grep -qx 'package/dist/adapters/kintone.d.ts'
+                grep -qx 'package/THIRD_PARTY_LICENSES.md' <<<"$entries"
+                grep -qx 'package/dist/node.js' <<<"$entries"
+                grep -qx 'package/dist/node.d.ts' <<<"$entries"
+                grep -qx 'package/dist/adapters/kintone.js' <<<"$entries"
+                grep -qx 'package/dist/adapters/kintone.d.ts' <<<"$entries"
                 ;;
             esac
-            if tar -xOf "$tgz" package/package.json | grep -q 'workspace:'; then
+            if tar -xOzf "$tgz" package/package.json | grep 'workspace:' >/dev/null; then
               echo "Unresolved workspace: reference in $tgz package.json"
               exit 1
             fi
             while IFS= read -r js_entry; do
-              if tar -xOf "$tgz" "$js_entry" | grep -qE 'workspace:|@herita/test-fixtures'; then
+              if tar -xOzf "$tgz" "$js_entry" | grep -E 'workspace:|@herita/test-fixtures' >/dev/null; then
                 echo "Unexpected workspace or private fixture reference in $tgz ($js_entry)"
                 exit 1
               fi
-            done < <(tar -tzf "$tgz" | grep -E '^package/dist/.*\.js$')
+            done < <(grep -E '^package/dist/.*\.js$' <<<"$entries")
           done
