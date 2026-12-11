@@ -9,7 +9,7 @@ import {
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react';
-import { useMemo, useRef, useState } from 'react';
+import { type MutableRefObject, useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert.tsx';
 import { Badge } from '@/components/ui/badge.tsx';
 import { Button } from '@/components/ui/button.tsx';
@@ -34,6 +34,7 @@ import { MESSAGES } from '@/lib/messages.ts';
 export const ArchiveOverview = ({
   archive,
   fullVerification,
+  verifyAbortRef,
   onFullVerificationComplete,
   onSelectCollection,
   isMigrating,
@@ -43,7 +44,11 @@ export const ArchiveOverview = ({
 }: {
   archive: OpenedArchive;
   fullVerification: ArchiveVerificationReport | null;
-  onFullVerificationComplete: (report: ArchiveVerificationReport) => void;
+  verifyAbortRef?: MutableRefObject<AbortController | null>;
+  onFullVerificationComplete: (
+    targetArchive: OpenedArchive,
+    report: ArchiveVerificationReport
+  ) => void;
   onSelectCollection: (archiveCollectionId: string) => void;
   isMigrating: boolean;
   migrationSuccess: BrowserMigrationSuccess | null;
@@ -56,7 +61,8 @@ export const ArchiveOverview = ({
     total: number;
     currentPath: string;
   } | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
+  const localAbortRef = useRef<AbortController | null>(null);
+  const abortRef = verifyAbortRef ?? localAbortRef;
 
   const report = fullVerification ?? archive.startupVerification;
   const { manifest } = archive;
@@ -72,24 +78,46 @@ export const ArchiveOverview = ({
   const isLargeArchive = estimatedSizeBytes >= BROWSER_MIGRATION_LARGE_BYTES_THRESHOLD;
   const canMigrateInBrowser = isLegacyArchive && report.status === 'valid';
 
+  useEffect(() => {
+    setVerifying(false);
+    setProgress(null);
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, [archive, abortRef]);
+
   const handleRunFullVerify = async () => {
+    abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    const targetArchive = archive;
     setVerifying(true);
     setProgress({ done: 0, total: report.totalTrackedCount, currentPath: '' });
     try {
-      const result = await archive.verifyAllEntries({
+      const result = await targetArchive.verifyAllEntries({
         signal: controller.signal,
-        onProgress: (p) => setProgress(p),
+        onProgress: (p) => {
+          if (!controller.signal.aborted && abortRef.current === controller) {
+            setProgress(p);
+          }
+        },
       });
-      onFullVerificationComplete(result);
+      if (controller.signal.aborted || abortRef.current !== controller) return;
+      onFullVerificationComplete(targetArchive, result);
     } catch (error) {
-      if (!(error instanceof DOMException && error.name === 'AbortError')) {
+      if (
+        !controller.signal.aborted &&
+        abortRef.current === controller &&
+        !(error instanceof DOMException && error.name === 'AbortError')
+      ) {
         console.error(error);
       }
     } finally {
-      setVerifying(false);
-      abortRef.current = null;
+      if (abortRef.current === controller) {
+        setVerifying(false);
+        abortRef.current = null;
+      }
     }
   };
 

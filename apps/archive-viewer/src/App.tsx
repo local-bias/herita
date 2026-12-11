@@ -68,6 +68,7 @@ export const App = () => {
 
   const [archive, setArchive] = useState<OpenedArchive | null>(null);
   const archiveRef = useRef<OpenedArchive | null>(null);
+  const verifyAbortRef = useRef<AbortController | null>(null);
   const [fullVerification, setFullVerification] = useState<ArchiveVerificationReport | null>(null);
   const [view, setView] = useState<ActiveView>({ kind: 'overview' });
   const [history, setHistory] = useState<ActiveView[]>([]);
@@ -86,6 +87,8 @@ export const App = () => {
   } | null>(null);
 
   const loadOpenedArchive = useCallback((opened: OpenedArchive) => {
+    verifyAbortRef.current?.abort();
+    verifyAbortRef.current = null;
     const previous = archiveRef.current;
     archiveRef.current = opened;
     if (previous && previous !== opened) {
@@ -112,6 +115,8 @@ export const App = () => {
 
   useEffect(() => {
     return () => {
+      verifyAbortRef.current?.abort();
+      verifyAbortRef.current = null;
       archiveRef.current?.close();
       archiveRef.current = null;
     };
@@ -209,7 +214,17 @@ export const App = () => {
     }
   };
 
+  const handleFullVerificationComplete = useCallback(
+    (targetArchive: OpenedArchive, report: ArchiveVerificationReport) => {
+      if (archiveRef.current !== targetArchive) return;
+      setFullVerification(report);
+    },
+    []
+  );
+
   const handleCloseArchive = () => {
+    verifyAbortRef.current?.abort();
+    verifyAbortRef.current = null;
     archiveRef.current?.close();
     archiveRef.current = null;
     setArchive(null);
@@ -539,7 +554,8 @@ export const App = () => {
             <ArchiveOverview
               archive={archive}
               fullVerification={fullVerification}
-              onFullVerificationComplete={setFullVerification}
+              verifyAbortRef={verifyAbortRef}
+              onFullVerificationComplete={handleFullVerificationComplete}
               onSelectCollection={(archiveCollectionId) => {
                 setHistory([]);
                 setView({ kind: 'list', archiveCollectionId });
