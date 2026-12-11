@@ -11,6 +11,7 @@ import {
   resolveFieldType,
 } from '@herita/archive-format';
 import { normalizeDecimalKey } from './decimal-key.ts';
+import { isNumericReferenceSourceType } from './query-evaluator.ts';
 
 /** 数値として照合を再試行する型（文字列キー "1" と数値 1.0 等を同一視するため） */
 const NUMERIC_KEY_TYPES = new Set<CanonicalFieldType>([
@@ -20,6 +21,16 @@ const NUMERIC_KEY_TYPES = new Set<CanonicalFieldType>([
   'duration',
   'rating',
 ]);
+
+/** 参照・ルックアップのキー照合および差分比較で数値として扱うフィールドかを判定する。 */
+export const isNumericKeyField = (field: NormalizedSubtableField | undefined): boolean => {
+  if (!field) return false;
+  const resolved = resolveFieldType(field.type);
+  return (
+    NUMERIC_KEY_TYPES.has(resolved) ||
+    (resolved === 'reference' && isNumericReferenceSourceType(field.sourceType))
+  );
+};
 
 export type TargetAvailability =
   | { available: true; collection: LoadedArchiveCollection; isPartial: boolean }
@@ -226,9 +237,6 @@ export const findRecordIdsByKey = (
     return collection.reader.findRecordIdsByRecordId(value);
   }
 
-  const isNumericField = (field: NormalizedSubtableField | undefined): boolean =>
-    field !== undefined && NUMERIC_KEY_TYPES.has(resolveFieldType(field.type));
-
   if (key.subtableCode !== undefined) {
     const schema = findFieldSchema(collection.schema.fields, key.fieldCode, key.subtableCode);
     return findRecordIdsInScope(
@@ -236,7 +244,7 @@ export const findRecordIdsByKey = (
       key.fieldCode,
       value,
       { subtableCode: key.subtableCode },
-      isNumericField(schema)
+      isNumericKeyField(schema)
     );
   }
 
@@ -247,7 +255,7 @@ export const findRecordIdsByKey = (
       key.fieldCode,
       value,
       { topLevelOnly: true },
-      isNumericField(topLevelSchema)
+      isNumericKeyField(topLevelSchema)
     );
   }
 
@@ -272,7 +280,7 @@ export const findRecordIdsByKey = (
       key.fieldCode,
       value,
       { topLevelOnly: true },
-      isNumericField(topLevelSchema)
+      isNumericKeyField(topLevelSchema)
     )) {
       resultIds.add(id);
     }
@@ -283,7 +291,7 @@ export const findRecordIdsByKey = (
       key.fieldCode,
       value,
       { subtableCode: sm.subtableCode },
-      isNumericField(sm.schema)
+      isNumericKeyField(sm.schema)
     )) {
       resultIds.add(id);
     }

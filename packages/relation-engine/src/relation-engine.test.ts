@@ -564,4 +564,204 @@ describe('relation-engine generic filter evaluator & sorter', () => {
       )
     ).toBe(true);
   });
+
+  it('matches numeric reference target keys, rejects non-numeric ordering, sorts prefixed autonumbers naturally, and normalizes numeric lookup diffs', async () => {
+    // 非数値の文字列が数値フィールドの順序比較（gt/lt/gte/lte）に一致しないこと
+    expect(
+      evaluateRelationFilter(
+        makeRec('bad1', { amount: 'abc' }),
+        { op: 'gt', fieldCode: 'amount', value: 5 },
+        schemaFields
+      )
+    ).toBe(false);
+    expect(
+      evaluateRelationFilter(
+        makeRec('bad2', { amount: 'abc' }),
+        { op: 'lt', fieldCode: 'amount', value: 5 },
+        schemaFields
+      )
+    ).toBe(false);
+
+    // 接頭辞付き採番（INV-9, INV-10）が自然順に並ぶこと
+    const invFields: NormalizedField[] = [
+      { code: 'inv_no', label: '請求番号', type: 'autonumber' },
+    ];
+    const sortedInv = sortRecordsByClauses(
+      [
+        makeRec('a', { inv_no: 'INV-10' }),
+        makeRec('b', { inv_no: 'INV-2' }),
+        makeRec('c', { inv_no: 'INV-9' }),
+      ],
+      [{ fieldCode: 'inv_no', direction: 'asc' }],
+      invFields
+    );
+    expect(sortedInv.map((r) => r.fields.inv_no)).toEqual(['INV-2', 'INV-9', 'INV-10']);
+
+    // 照合先キーが reference (sourceType: NUMBER) のとき "1.50" と "1.5" が一致し、
+    // かつ fieldMappings の数値差分比較で "100.00" と "100" が同一視されること
+    const lookupRel: ArchiveRelation = {
+      id: 'rel-num-ref-target',
+      type: 'lookup',
+      cardinality: 'one',
+      source: { archiveCollectionId: 'c001', fieldCode: 'ref_no' },
+      targets: [
+        {
+          sourceSystem: 'kintone',
+          sourceSystemId: 'example',
+          sourceCollectionId: 'master',
+          namespace: null,
+          archiveCollectionId: 'c002',
+          status: 'included',
+          key: { kind: 'field', fieldCode: 'master_ref_no' },
+        },
+      ],
+      fieldMappings: [{ sourceFieldCode: 'copied_price', targetFieldCode: 'unit_price' }],
+    };
+
+    const built = await buildArchiveBundle({
+      archiveId: 'herita-ref-num-target',
+      generator: { name: 'test', version: '1.1.0' },
+      createdAt: '2026-06-01T10:00:00.000Z',
+      source: {
+        system: 'kintone',
+        sourceSystemId: 'example',
+        origin: 'https://example.invalid',
+        namespace: null,
+        executedBy: { id: 'u1', name: 'Tester' },
+      },
+      rootArchiveCollectionId: 'c001',
+      collections: [
+        {
+          archiveCollectionId: 'c001',
+          sourceCollectionId: 'orders',
+          name: 'Orders',
+          isRoot: true,
+          accessScope: 'full',
+          includeAttachments: false,
+          normalizedSchema: {
+            formatVersion: ARCHIVE_FORMAT_VERSION,
+            archiveCollectionId: 'c001',
+            sourceSystem: 'kintone',
+            sourceSystemId: 'example',
+            sourceCollectionId: 'orders',
+            namespace: null,
+            name: 'Orders',
+            revision: '1',
+            fields: [
+              { code: 'ref_no', label: 'RefNo', type: 'reference', sourceType: 'NUMBER' },
+              { code: 'copied_price', label: '単価', type: 'number' },
+            ],
+          },
+          records: [{ recordId: 'o1', fields: { ref_no: '1.50', copied_price: '100.00' } }],
+        },
+        {
+          archiveCollectionId: 'c002',
+          sourceCollectionId: 'master',
+          name: 'Master',
+          accessScope: 'full',
+          includeAttachments: false,
+          normalizedSchema: {
+            formatVersion: ARCHIVE_FORMAT_VERSION,
+            archiveCollectionId: 'c002',
+            sourceSystem: 'kintone',
+            sourceSystemId: 'example',
+            sourceCollectionId: 'master',
+            namespace: null,
+            name: 'Master',
+            revision: '1',
+            fields: [
+              {
+                code: 'master_ref_no',
+                label: 'MasterRefNo',
+                type: 'reference',
+                sourceType: 'NUMBER',
+              },
+              { code: 'unit_price', label: '単価', type: 'number' },
+            ],
+          },
+          records: [{ recordId: 'm1', fields: { master_ref_no: '1.5', unit_price: '100' } }],
+        },
+      ],
+      relations: [lookupRel],
+    });
+
+    const opened = await openArchive(
+      new MemoryArchiveSource(Object.fromEntries(built.entries.entries()), 'ref-num-target')
+    );
+    try {
+      const rec = opened.getCollection('c001')!.reader.getRecordById('o1')!;
+      const res = resolveLookupRelation(opened, lookupRel, rec);
+      expect(res.status).toBe('resolved');
+      expect(res.targetRecord?.recordId).toBe('m1');
+      expect(res.copiedValueDiffers).toBe(false);
+      expect(res.mappingDiffs).toEqual([]);
+    } finally {
+      await opened.closeAsync();
+    }
+  });
+
+  it('handles prefixed autonumber, string CALC reference, and invalid temporal ordering filters consistently', () => {
+    const fields: NormalizedField[] = [
+      { code: 'inv_no', label: '請求番号', type: 'autonumber' },
+      { code: 'calc_label', label: '計算ラベル', type: 'reference', sourceType: 'CALC' },
+      { code: 'happened_at', label: '発生日時', type: 'datetime' },
+    ];
+    const mk = (id: string, f: StoredRecord['fields']): StoredRecord => ({
+      recordId: id,
+      revision: '1',
+      createdAt: null,
+      updatedAt: null,
+      creatorId: null,
+      creatorName: null,
+      modifierId: null,
+      modifierName: null,
+      fieldsJson: JSON.stringify(f),
+      fields: f,
+      body: null,
+      sourceRawJson: null,
+      sourceRaw: undefined,
+    });
+
+    const r9 = mk('1', {
+      inv_no: 'INV-9',
+      calc_label: 'A-100',
+      happened_at: '2026-01-05T00:00:00Z',
+    });
+    const r10 = mk('2', { inv_no: 'INV-10', calc_label: 'B-200', happened_at: 'not-a-date' });
+
+    // 接頭辞付き autonumber は自然順で比較でき、自身との >= / <= も一致する
+    expect(
+      evaluateRelationFilter(r10, { op: 'gt', fieldCode: 'inv_no', value: 'INV-9' }, fields)
+    ).toBe(true);
+    expect(
+      evaluateRelationFilter(r9, { op: 'gt', fieldCode: 'inv_no', value: 'INV-10' }, fields)
+    ).toBe(false);
+    expect(
+      evaluateRelationFilter(r10, { op: 'gte', fieldCode: 'inv_no', value: 'INV-10' }, fields)
+    ).toBe(true);
+    expect(
+      evaluateRelationFilter(r10, { op: 'lte', fieldCode: 'inv_no', value: 'INV-10' }, fields)
+    ).toBe(true);
+
+    // 文字列結果の CALC 参照は文字列順序比較できる
+    expect(
+      evaluateRelationFilter(r10, { op: 'gt', fieldCode: 'calc_label', value: 'A-100' }, fields)
+    ).toBe(true);
+
+    // 不正日時文字列は順序比較（gt/lt）で文字列フォールバックせず false になる
+    expect(
+      evaluateRelationFilter(
+        r10,
+        { op: 'gt', fieldCode: 'happened_at', value: '2026-01-05' },
+        fields
+      )
+    ).toBe(false);
+    expect(
+      evaluateRelationFilter(
+        r10,
+        { op: 'lt', fieldCode: 'happened_at', value: '2026-01-05' },
+        fields
+      )
+    ).toBe(false);
+  });
 });

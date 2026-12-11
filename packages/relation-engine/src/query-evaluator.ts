@@ -5,6 +5,7 @@ import {
   type CanonicalFieldValue,
   type CanonicalSubtableRow,
   type NormalizedField,
+  normalizeDateTimeOrDateForIndex,
   normalizeTemporalFilterBound,
   normalizeTemporalValueForIndex,
   type ParsedRelationFilterExpr,
@@ -38,17 +39,52 @@ const NUMERIC_COMPARE_TYPES = new Set<CanonicalFieldType>([
 /** `reference` 型でも元システムの型が数値系（kintone の NUMBER ルックアップ等）なら数値比較を適用する */
 const NUMERIC_REFERENCE_SOURCE_TYPES = new Set<string>(['NUMBER', 'CALC']);
 
-const isNumericComparableField = (
+/** `reference` 型の `sourceType` が数値系であるかを判定する。 */
+export const isNumericReferenceSourceType = (sourceType?: string | null): boolean =>
+  typeof sourceType === 'string' && NUMERIC_REFERENCE_SOURCE_TYPES.has(sourceType);
+
+/** 比較・ソートで数値として扱うフィールドかを判定する。 */
+export const isNumericComparableField = (
   fieldType: CanonicalFieldType | null,
   sourceType?: string | null
 ): boolean =>
   fieldType !== null &&
   (NUMERIC_COMPARE_TYPES.has(fieldType) ||
-    (fieldType === 'reference' &&
-      typeof sourceType === 'string' &&
-      NUMERIC_REFERENCE_SOURCE_TYPES.has(sourceType)));
+    (fieldType === 'reference' && isNumericReferenceSourceType(sourceType)));
 
 const ALL_DIGITS_RE = /^\d+$/;
+const NATURAL_SEGMENT_RE = /\d+|\D+/g;
+
+/**
+ * 接頭辞付き採番（`INV-9`, `INV-10` など）を自然順で比較する。
+ * 連続する数字部分を任意精度の数値として比較し、数値が等しい場合（`09` と `9` 等）は
+ * 原文の辞書順でタイブレークすることで全順序（推移律）を保証する。
+ */
+const compareNaturalStrings = (left: string, right: string): number => {
+  if (left === right) return 0;
+  const leftParts = left.match(NATURAL_SEGMENT_RE) ?? [];
+  const rightParts = right.match(NATURAL_SEGMENT_RE) ?? [];
+  const len = Math.min(leftParts.length, rightParts.length);
+  for (let i = 0; i < len; i++) {
+    const lp = leftParts[i]!;
+    const rp = rightParts[i]!;
+    if (lp === rp) continue;
+    const lDigits = ALL_DIGITS_RE.test(lp);
+    const rDigits = ALL_DIGITS_RE.test(rp);
+    if (lDigits && rDigits) {
+      const lTrim = lp.replace(/^0+(?=\d)/, '');
+      const rTrim = rp.replace(/^0+(?=\d)/, '');
+      if (lTrim.length !== rTrim.length) return lTrim.length < rTrim.length ? -1 : 1;
+      if (lTrim !== rTrim) return lTrim < rTrim ? -1 : 1;
+      continue;
+    }
+    return lp < rp ? -1 : 1;
+  }
+  if (leftParts.length !== rightParts.length) {
+    return leftParts.length < rightParts.length ? -1 : 1;
+  }
+  return left < right ? -1 : 1;
+};
 
 /**
  * 主キー同士を比較する。両方が全桁数字なら桁数→辞書順で数値順に比較し（巨大な整数でも精度を失わない）、
@@ -224,7 +260,7 @@ const compareScalar = (
   fieldType: CanonicalFieldType | null,
   operator: 'eq' | 'neq' | 'lt' | 'lte' | 'gt' | 'gte' = 'eq',
   sourceType?: string | null
-): number => {
+): number | null => {
   if (typeof right === 'boolean' || fieldType === 'boolean') {
     const l = leftRaw.toLowerCase();
     const r = typeof right === 'boolean' ? (right ? 'true' : 'false') : String(right).toLowerCase();
@@ -237,12 +273,21 @@ const compareScalar = (
 
   if (fieldType !== null && TEMPORAL_COMPARE_TYPES.has(fieldType)) {
     const ln = normalizeTemporalValueForIndex(fieldType, leftRaw);
+    const rightStr = String(right);
     const rn =
+      fieldType === 'datetime' ||
+      fieldType === 'created_at' ||
+      fieldType === 'updated_at' ||
       fieldType === 'datetime_range'
-        ? normalizeTemporalFilterBound(fieldType, operator, String(right))
-        : normalizeTemporalValueForIndex(fieldType, String(right));
+        ? normalizeDateTimeOrDateForIndex(rightStr) !== null
+          ? normalizeTemporalFilterBound(fieldType, operator, rightStr)
+          : null
+        : normalizeTemporalValueForIndex(fieldType, rightStr);
     if (ln !== null && ln !== undefined && rn !== null && rn !== undefined) {
       return ln === rn ? 0 : ln < rn ? -1 : 1;
+    }
+    if (operator === 'lt' || operator === 'lte' || operator === 'gt' || operator === 'gte') {
+      return null;
     }
   }
 
@@ -252,6 +297,18 @@ const compareScalar = (
     const rd = parseDecimalKey(right as string | number);
     if (ld !== null && rd !== null) {
       return compareParsedDecimalKeys(ld, rd);
+    }
+    if (ld === null && rd === null) {
+      if (fieldType === 'autonumber') {
+        return compareNaturalStrings(leftRaw, String(right));
+      }
+      if (fieldType === 'reference' && sourceType === 'CALC') {
+        const rv = String(right);
+        return leftRaw === rv ? 0 : leftRaw < rv ? -1 : 1;
+      }
+    }
+    if (operator === 'lt' || operator === 'lte' || operator === 'gt' || operator === 'gte') {
+      return null;
     }
   }
 
@@ -346,17 +403,25 @@ export const evaluateRelationFilter = (
             (v) => compareScalar(v, expr.value, fieldType, 'neq', sourceType) !== 0
           );
         case 'lt':
-          return values.some((v) => compareScalar(v, expr.value, fieldType, 'lt', sourceType) < 0);
+          return values.some((v) => {
+            const cmp = compareScalar(v, expr.value, fieldType, 'lt', sourceType);
+            return cmp !== null && cmp < 0;
+          });
         case 'lte':
-          return values.some(
-            (v) => compareScalar(v, expr.value, fieldType, 'lte', sourceType) <= 0
-          );
+          return values.some((v) => {
+            const cmp = compareScalar(v, expr.value, fieldType, 'lte', sourceType);
+            return cmp !== null && cmp <= 0;
+          });
         case 'gt':
-          return values.some((v) => compareScalar(v, expr.value, fieldType, 'gt', sourceType) > 0);
+          return values.some((v) => {
+            const cmp = compareScalar(v, expr.value, fieldType, 'gt', sourceType);
+            return cmp !== null && cmp > 0;
+          });
         case 'gte':
-          return values.some(
-            (v) => compareScalar(v, expr.value, fieldType, 'gte', sourceType) >= 0
-          );
+          return values.some((v) => {
+            const cmp = compareScalar(v, expr.value, fieldType, 'gte', sourceType);
+            return cmp !== null && cmp >= 0;
+          });
       }
     }
   }
@@ -402,7 +467,14 @@ export const sortRecordsByClauses = (
           // 数値として解釈できる値を先に、非数値文字列を後に並べる（混在時の推移律を保証）
           cmp = ad !== null ? -1 : 1;
         } else {
-          cmp = aVal === bVal ? 0 : aVal < bVal ? -1 : 1;
+          cmp =
+            fieldType === 'autonumber'
+              ? compareNaturalStrings(aVal, bVal)
+              : aVal === bVal
+                ? 0
+                : aVal < bVal
+                  ? -1
+                  : 1;
         }
       } else {
         cmp = aVal === bVal ? 0 : aVal < bVal ? -1 : 1;

@@ -801,6 +801,29 @@ describe('archive-format datetime normalization', () => {
     expect(normalizeTemporalFilterBound('datetime_range', 'lte', '2026-04-01T09:00:00+09:00')).toBe(
       '2026-04-01T00:00:00.000Z'
     );
+    // datetime / created_at / updated_at でも暦日境界の lte / gt が同日末尾へ拡張される
+    expect(normalizeTemporalFilterBound('datetime', 'lte', '2026-01-05')).toBe(
+      '2026-01-05T23:59:59.999Z'
+    );
+    expect(normalizeTemporalFilterBound('datetime', 'gt', '2026-01-05')).toBe(
+      '2026-01-05T23:59:59.999Z'
+    );
+    expect(normalizeTemporalFilterBound('datetime', 'gte', '2026-01-05')).toBe(
+      '2026-01-05T00:00:00.000Z'
+    );
+    expect(normalizeTemporalFilterBound('created_at', 'lte', '2026-01-05')).toBe(
+      '2026-01-05T23:59:59.999Z'
+    );
+    expect(normalizeTemporalFilterBound('updated_at', 'lte', '2026-01-05')).toBe(
+      '2026-01-05T23:59:59.999Z'
+    );
+    // 0001〜0099 年の暦日を正しく検証し、4 桁年を超えるオーバーフロー日時は null にする
+    expect(normalizeDateForIndex('0001-01-01')).toBe('0001-01-01');
+    expect(normalizeDateForIndex('0099-12-31')).toBe('0099-12-31');
+    expect(normalizeDateForIndex('0004-02-29')).toBe('0004-02-29');
+    expect(normalizeDateForIndex('0005-02-29')).toBeNull();
+    expect(normalizeDateTimeForIndex('0050-06-15T00:00:00Z')).toBe('0050-06-15T00:00:00.000Z');
+    expect(normalizeDateTimeForIndex('9999-12-31T23:59:59-09:00')).toBeNull();
   });
 });
 

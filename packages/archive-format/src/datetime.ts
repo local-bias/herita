@@ -38,7 +38,11 @@ export const normalizeDateTimeForIndex = (value: string): string | null => {
   }
   const parsed = new Date(`${datePart}T${hh}:${mm}:${ss ?? '00'}${fraction ?? ''}${offset}`);
   if (Number.isNaN(parsed.getTime())) return null;
-  return parsed.toISOString();
+  const utcYear = parsed.getUTCFullYear();
+  if (utcYear < 0 || utcYear > 9999) return null;
+  const iso = parsed.toISOString();
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(iso)) return null;
+  return iso;
 };
 
 /**
@@ -51,7 +55,9 @@ export const normalizeDateForIndex = (value: string): string | null => {
   const year = Number(match[1]);
   const month = Number(match[2]);
   const day = Number(match[3]);
-  const probe = new Date(Date.UTC(year, month - 1, day));
+  const probe = new Date(0);
+  probe.setUTCFullYear(year, month - 1, day);
+  probe.setUTCHours(0, 0, 0, 0);
   if (
     probe.getUTCFullYear() !== year ||
     probe.getUTCMonth() !== month - 1 ||
@@ -114,19 +120,31 @@ export const normalizeTemporalRangeForIndex = (
 
 /**
  * 日時系・期間系フィルターの比較境界値を索引と同じ正規形へ揃える。
- * `datetime_range` で暦日（`YYYY-MM-DD`）を比較値に指定した場合、`lte` / `gt` は同日末尾
- * `YYYY-MM-DDT23:59:59.999Z` へ拡張し、`gte` / `lt` は暦日文字列のまま比較する。
+ * `datetime` / `created_at` / `updated_at` / `datetime_range` で暦日（`YYYY-MM-DD`）を
+ * 比較値に指定した場合、`lte` / `gt` は同日末尾 `YYYY-MM-DDT23:59:59.999Z` へ拡張する。
+ * `gte` / `lt` は `datetime_range` では暦日文字列のまま、それ以外の日時型では同日先頭
+ * `YYYY-MM-DDT00:00:00.000Z` へ揃える。
  */
 export const normalizeTemporalFilterBound = (
   type: string,
   operator: 'eq' | 'neq' | 'gt' | 'gte' | 'lt' | 'lte',
   value: string
 ): string => {
-  if (type === 'datetime_range') {
+  if (
+    type === 'datetime' ||
+    type === 'created_at' ||
+    type === 'updated_at' ||
+    type === 'datetime_range'
+  ) {
     const parsed = normalizeDateTimeOrDateForIndex(value);
     if (!parsed) return value;
-    if (parsed.isCalendarDate && (operator === 'lte' || operator === 'gt')) {
-      return `${parsed.normalized}T23:59:59.999Z`;
+    if (parsed.isCalendarDate) {
+      if (operator === 'lte' || operator === 'gt') {
+        return `${parsed.normalized}T23:59:59.999Z`;
+      }
+      if (type !== 'datetime_range' && (operator === 'gte' || operator === 'lt')) {
+        return `${parsed.normalized}T00:00:00.000Z`;
+      }
     }
     return parsed.normalized;
   }

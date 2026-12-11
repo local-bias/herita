@@ -5,8 +5,11 @@ import type {
   CanonicalSubtableRow,
   RelationResolutionStatus,
 } from '@herita/archive-format';
+import { normalizeDecimalKey } from './decimal-key.ts';
 import {
+  findFieldSchema,
   findRecordIdsByKey,
+  isNumericKeyField,
   isUsableKeyRef,
   resolveTargetAvailability,
   type TargetAvailability,
@@ -264,7 +267,9 @@ const computeMappingDiffs = (
   relation: ArchiveRelation,
   sourceRecord: StoredRecord,
   targetRecord: StoredRecord,
-  subtableRowId: string | undefined
+  subtableRowId: string | undefined,
+  sourceCollection: LoadedArchiveCollection | undefined,
+  targetCollection: LoadedArchiveCollection
 ): LookupFieldMappingDiff[] =>
   (relation.fieldMappings ?? [])
     .map((mapping) => ({
@@ -280,7 +285,25 @@ const computeMappingDiffs = (
       ),
       currentTargetValue: stringifyCanonicalValue(targetRecord.fields[mapping.targetFieldCode]),
     }))
-    .filter((diff) => diff.copiedValue !== diff.currentTargetValue);
+    .filter((diff) => {
+      if (diff.copiedValue === diff.currentTargetValue) return false;
+      const sourceField = sourceCollection
+        ? findFieldSchema(
+            sourceCollection.schema.fields,
+            diff.sourceFieldCode,
+            relation.source.subtableCode
+          )
+        : undefined;
+      const targetField = findFieldSchema(targetCollection.schema.fields, diff.targetFieldCode);
+      if (isNumericKeyField(sourceField) || isNumericKeyField(targetField)) {
+        const leftNorm = normalizeDecimalKey(diff.copiedValue);
+        const rightNorm = normalizeDecimalKey(diff.currentTargetValue);
+        if (leftNorm !== null && rightNorm !== null && leftNorm === rightNorm) {
+          return false;
+        }
+      }
+      return true;
+    });
 
 const firstAvailableCollection = (
   archive: OpenedArchive,
@@ -419,9 +442,17 @@ export const resolveLookupRelation = (
     };
   }
 
+  const sourceCollection = archive.getCollection(relation.source.archiveCollectionId);
   const mappingDiffs = isMulti
     ? []
-    : computeMappingDiffs(relation, sourceRecord, matches[0]!.record, options?.subtableRowId);
+    : computeMappingDiffs(
+        relation,
+        sourceRecord,
+        matches[0]!.record,
+        options?.subtableRowId,
+        sourceCollection,
+        matches[0]!.targetCollection
+      );
   const isComplete = unmatched.length === 0 && !targetIsPartial;
   return {
     ...base,
