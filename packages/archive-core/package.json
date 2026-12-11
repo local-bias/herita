@@ -1,6 +1,6 @@
 {
   "name": "@herita/archive-core",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Herita archive reader, writer, verifier, SQLite query engine, and CSV/JSON re-exporter.",
   "license": "MIT",
   "type": "module",
