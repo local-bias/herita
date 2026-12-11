@@ -167,7 +167,7 @@ archive.zip (または展開ディレクトリ)
 ### 日時値の規則
 
 - `datetime`・`created_at`・`updated_at`（レコード列・コメント・履歴を含む）は、書き込み側が **RFC 3339（オフセットまたは `Z` 必須）** で出力しなければなりません。
-- 索引（`field_values.date_value` 等）では、比較とソートのために UTC の `YYYY-MM-DDTHH:mm:ss.sssZ` へ正規化します。等値・範囲のどちらの絞り込みも正規化後の値で比較します。`fields_json` の値は原文のまま保持します。
+- 索引（`field_values.date_value` 等）では、比較とソートのために UTC の `YYYY-MM-DDTHH:mm:ss.sssZ` へ正規化します。等値・範囲のどちらの絞り込みも正規化後の値で比較します。`datetime` / `created_at` / `updated_at` / `datetime_range` の範囲条件に暦日（`YYYY-MM-DD`）が指定された場合、`lte` / `gt` は同日末尾（`T23:59:59.999Z`）へ展開します。`fields_json` の値は原文のまま保持します。
 - 存在しない暦日（`2026-02-30` 等）、`24:00`、閏秒 `:60`、範囲外のオフセットは、翌日などへ繰り上げずに不正値として扱います。
 - オフセットのない日時や解釈できない日時は、索引上の日時値を持ちません（絞り込みやソートの対象外になり、ソートでは末尾に回ります）。ビルダーはその件数をコレクションの警告に記録します。
 - `date` と `time` はタイムゾーンを持たない値として扱い、変換しません。
@@ -224,7 +224,7 @@ archive.zip (または展開ディレクトリ)
    - インデックス：`(record_id, occurred_at)`。`occurred_at` は UTC の RFC 3339 へ正規化する。`actor_json` は v1.1.0 末尾任意列。
    - `kind` の既知値：`created` / `updated` / `deleted` / `restored` / `status_changed` / `assigned` / `commented` / `other`。未知の値は保持します（§2）。
 7. **`records_fts USING fts5(record_id UNINDEXED, search_text, tokenize = 'trigram')`**（推奨・任意索引）
-   - 日本語部分一致向け全文検索索引（3文字未満の検索語はリーダー側で `LIKE` フォールバックする）。超大容量コレクション等で本テーブルが省略されている場合、リーダーは `records` / `record_comments` に対する `LIKE` 検索へ安全にフォールバックする。
+   - 日本語部分一致向け全文検索索引（3文字未満の検索語はリーダー側で `LIKE` フォールバックする）。新規作成時は `search_text` を Unicode NFKC 正規化＋小文字化して格納し、リーダーはクエリ側も NFKC 正規化（NFKC 未適用の旧アーカイブとの互換のため原文との OR 照合）で検索する。超大容量コレクション等で本テーブルが省略されている場合、リーダーは `records` / `record_comments` に対する `LIKE` 検索へ安全にフォールバックする。
    - 索引対象は主キー・作成者／更新者名・フィールド値（ユーザーの `email` 等を含む）・本文・コメント本文・コメント投稿者名・履歴の要約です。
 
 ---
@@ -242,7 +242,7 @@ archive.zip (または展開ディレクトリ)
 照合に使うキーは、名前から推測せず明示します。
 
 - `{ "kind": "record_id" }`：`records.record_id`（主キー）で照合します。
-- `{ "kind": "field", "fieldCode": "<code>", "subtableCode?": "<subtable>" }`：指定フィールドの値で照合します。同一コレクション内の複数サブテーブルでフィールドコードが衝突するシステムでは `subtableCode` を明示して区別します（フィルター AST の各条件でも同様に `subtableCode` を指定可能）。`reference` / `lookup` の参照先キーはトップレベルのフィールドだけを、`relatedRecords` の `targetKey` はサブテーブル内のフィールドも対象にします。数値系フィールドでは `"1"` と `1.0` を同じ値とみなします。
+- `{ "kind": "field", "fieldCode": "<code>", "subtableCode?": "<subtable>" }`：指定フィールドの値で照合します。同一コレクション内の複数サブテーブルでフィールドコードが衝突するシステムでは `subtableCode` を明示して区別します（フィルター AST の各条件でも同様に `subtableCode` を指定可能）。`reference` / `lookup` の参照先キーはトップレベルのフィールドだけを、`relatedRecords` の `targetKey` はサブテーブル内のフィールドも対象にします。文字列キーの照合は **Unicode 正規化を行わず原値一致**（業務コードの全角・半角や表記揺れを暗黙に同一視しない）とし、数値系フィールド（数値系の `sourceType` を持つ `reference` を含む）のみ `"1"` と `1.0` を任意精度十進正規化で同一視します。
 
 ### 参照先（`targets[*]`）
 

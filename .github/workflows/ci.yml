@@ -17,20 +17,33 @@ concurrency:
 
 jobs:
   verify:
-    name: Build, Lint, Typecheck & Test
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    name: Build, Lint, Typecheck & Test (${{ matrix.os }} / Node ${{ matrix.node-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            node-version: "24"
+            primary: true
+          - os: ubuntu-latest
+            node-version: "22.18"
+            primary: false
+          - os: windows-latest
+            node-version: "24"
+            primary: false
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: "24"
+          node-version: ${{ matrix.node-version }}
           cache: "pnpm"
 
       - name: Install dependencies
@@ -40,6 +53,7 @@ jobs:
         run: pnpm run build:packages
 
       - name: Lint & format check (Biome)
+        if: matrix.primary
         run: pnpm lint
 
       - name: Typecheck all workspace packages
@@ -49,6 +63,8 @@ jobs:
         run: pnpm test
 
       - name: Verify generated JSON Schemas are up to date
+        if: matrix.primary
+        shell: bash
         run: |
           pnpm emit:schemas
           git diff --exit-code docs/schemas/v1
@@ -59,26 +75,39 @@ jobs:
             exit 1
           fi
 
+      - name: Verify embedded SQLite WASM is up to date
+        if: matrix.primary
+        shell: bash
+        run: |
+          pnpm run embed:wasm
+          git diff --exit-code packages/archive-core/src/sqlite/generated/sqlite3-wasm-gzip.ts
+
+      - name: Verify generated THIRD_PARTY_LICENSES.md files are up to date
+        if: matrix.primary
+        run: pnpm run verify:licenses
+
       - name: Build offline & Web/PWA viewer bundles
+        if: matrix.primary
         run: pnpm run build:viewer
 
       - name: Verify viewer build artifacts
+        if: matrix.primary
         run: pnpm verify:build
 
       - name: CLI & MCP smoke test
+        shell: bash
         run: |
+          TMP_SAMPLE="$(node -e 'console.log(require("node:path").join(require("node:os").tmpdir(), "herita-ci-sample.zip"))')"
           pnpm cli --version
-          pnpm cli sample --out /tmp/herita-ci-sample.zip
-          pnpm cli verify /tmp/herita-ci-sample.zip
-          pnpm cli inspect /tmp/herita-ci-sample.zip
+          pnpm cli sample --out "$TMP_SAMPLE"
+          pnpm cli verify "$TMP_SAMPLE"
+          pnpm cli inspect "$TMP_SAMPLE"
           pnpm mcp --version
 
       - name: Verify npm package tarballs
+        if: matrix.primary
+        shell: bash
         run: |
-          cmp -s THIRD_PARTY_LICENSES.md packages/archive-core/THIRD_PARTY_LICENSES.md || {
-            echo "THIRD_PARTY_LICENSES.md and packages/archive-core/THIRD_PARTY_LICENSES.md are out of sync"
-            exit 1
-          }
           rm -rf /tmp/herita-pack-check
           mkdir -p /tmp/herita-pack-check
           for pkg in archive-format archive-core relation-engine cli mcp; do

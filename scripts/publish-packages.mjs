@@ -868,14 +868,17 @@ export async function publishPackagesSequentially(options) {
     for (const item of published) {
       log(`${item.name}@${item.version}`);
     }
-    if (!dryRun && gitTag) {
-      log(`Creating git tag${published.length > 1 ? 's' : ''}...`);
-      for (const item of published) {
-        await createGitTagIfMissing(item, { cwd: rootDir, exec, log });
-      }
-    }
   } else if (failed.length === 0) {
     warn('No unpublished projects to publish');
+  }
+
+  // 部分公開後の再実行で skipped 扱いになった公開済みパッケージにも、欠落タグがあれば補完作成する
+  const tagTargets = [...published, ...skipped];
+  if (!dryRun && gitTag && tagTargets.length > 0) {
+    log(`Creating git tag${tagTargets.length > 1 ? 's' : ''} if missing...`);
+    for (const item of tagTargets) {
+      await createGitTagIfMissing(item, { cwd: rootDir, exec, log });
+    }
   }
 
   if (failed.length > 0) {

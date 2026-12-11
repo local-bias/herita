@@ -17,7 +17,7 @@
   - **単一 HTML オフライン版（`herita-viewer.html`）**：JS・CSS・SQLite WASM を 1 ファイルに同梱。ダブルクリック（`file://`）でインターネット接続なしに動作します。
   - **静的 Web / PWA 版**：Service Worker によるオフラインキャッシュと公式 JSON Schema（`/schemas/v1/`）を同梱した静的ビルドを生成できます。
 - **ポータブルなオープン形式（v1.1.0）**：無圧縮（STORE）ZIP または展開フォルダ＋JSON メタデータ＋SQLite（FTS5 trigram）＋独立添付ファイルで構成。外部署名予約パス（`signatures/`）、添付シャーディング、コメント可視性、外部参照添付などの v1.1.0 拡張を備え、v1.0.0 との後方互換を維持しています。
-- **整合性検証と安全な閲覧**：SHA-256 による起動時・オンデマンド・全件チェックサム検証、ZIP Slip / ZIP 爆弾・シンボリックリンク防御、`rich_text` の厳格サニタイズ、HTML/SVG 添付の実行遮断とマジックバイト検証を備えています。
+- **整合性検証と安全な閲覧**：SHA-256 による起動時・オンデマンド・全件チェックサム検証（記録済みハッシュとの一致確認）、ZIP Slip / ZIP 爆弾・シンボリックリンク防御、オフライン単一 HTML への厳格な CSP 注入、`rich_text` の厳格サニタイズ、HTML/SVG 添付の実行遮断とマジックバイト検証を備えています。
 - **リレーションの誠実な解決**：ルックアップのコピー済み原値を上書きせず保持しつつマスタ差分を通知し、関連レコード一覧の `TODAY()` / `LOGINUSER()` 等の動的関数は無視せず「評価未対応」と明示します。
 
 > **注意（法定保存要件について）**
@@ -34,6 +34,12 @@
 | [`@herita/relation-engine`](./packages/relation-engine) | 汎用参照・ルックアップ照合・構造化フィルター AST 評価器 |
 | [`@herita/cli`](./packages/cli) | オフライン検証・概要表示・検索・再出力・移行・サンプル生成 CLI（`herita`） |
 | [`@herita/mcp`](./packages/mcp) | ローカル・読み取り専用・単一ユーザー MCP サーバー（`herita-mcp`） |
+
+### バージョニング方針（Versioning）
+
+- **アーカイブ形式仕様バージョン**（現在 `v1.1.0`）：`manifest.json` の `formatVersion` に記録されるデータ形式の仕様版数です。`1.x` 系列では後方互換・前方互換を維持します。
+- **npm パッケージバージョン**：各 `@herita/*` パッケージは Changesets により独立して SemVer 管理されます（例：`@herita/archive-format` が `1.1.x`、`@herita/archive-core` が `1.2.x` など、形式版数とは一致しない場合があります）。
+- **GitHub Release タグ（`vX.Y.Z`）**：オフライン単一 HTML ビューアーおよびサンプルアーカイブ配布物に対するリリース版数です。npm パッケージのタグは `@herita/<pkg>@<version>` 形式で付与されます。
 
 ---
 
@@ -101,7 +107,7 @@ npx @herita/cli migrate ./legacy.zip --out ./migrated.zip
 }
 ```
 
-環境変数 `HERITA_ARCHIVES` で複数指定することも可能です（POSIX は `:` 区切り、Windows は `;` 区切り）。
+環境変数 `HERITA_ARCHIVES` で複数指定することも可能です（POSIX は `:` 区切り、Windows は `;` 区切り）。起動時にチェックサム不一致が検出されたアーカイブは既定で拒否されます（警告付きで強制マウントする場合は `--allow-tampered` を明示指定してください）。
 
 提供ツール（すべて `readOnlyHint: true` / 書き込み操作なし）：
 - `list_archives`：マウント済みアーカイブ一覧・整合性ステータス

@@ -325,7 +325,7 @@ describe('publishPackagesSequentially', () => {
     },
   ];
 
-  it('publishes strictly sequentially, retries TLOG_CREATE_ENTRY_ERROR, and creates git tags only for newly published packages', async () => {
+  it('publishes strictly sequentially, retries TLOG_CREATE_ENTRY_ERROR, and creates missing git tags without duplicating existing ones', async () => {
     let activePublishes = 0;
     let maxConcurrency = 0;
     const publishSequence = [];
@@ -385,6 +385,10 @@ describe('publishPackagesSequentially', () => {
         }
 
         if (cmd === 'git' && args[0] === 'rev-parse') {
+          // 既に公開済みの archive-format@1.1.0 はタグ作成済み、新規2件は未作成として振る舞う
+          if (args.includes('refs/tags/@herita/archive-format@1.1.0')) {
+            return { code: 0, stdout: 'deadbeef\n', stderr: '' };
+          }
           return { code: 1, stdout: '', stderr: '' };
         }
         if (cmd === 'git' && args[0] === 'tag') {
@@ -415,6 +419,42 @@ describe('publishPackagesSequentially', () => {
     expect(createdTags).toEqual(['@herita/archive-core@1.2.1', '@herita/relation-engine@1.1.1']);
     expect(logs).toContain('New tag:  @herita/archive-core@1.2.1');
     expect(logs).toContain('New tag:  @herita/relation-engine@1.1.1');
+  });
+
+  it('backfills missing git tags for skipped (already published on npm) packages on rerun', async () => {
+    const createdTags = [];
+    const summary = await publishPackagesSequentially({
+      rootDir: '/repo',
+      packages: [samplePackages[0]],
+      interPackageDelayMs: 0,
+      sleep: async () => {},
+      log: () => {},
+      warn: () => {},
+      error: () => {},
+      exec: async (cmd, args) => {
+        if (cmd === 'npm' && args[0] === 'info') {
+          return {
+            code: 0,
+            stdout: JSON.stringify({ name: '@herita/archive-format', version: '1.1.0' }),
+            stderr: '',
+          };
+        }
+        if (cmd === 'git' && args[0] === 'rev-parse') {
+          return { code: 1, stdout: '', stderr: '' };
+        }
+        if (cmd === 'git' && args[0] === 'tag') {
+          createdTags.push(args[1]);
+          return { code: 0, stdout: '', stderr: '' };
+        }
+        throw new Error(`Unexpected command: ${cmd} ${args.join(' ')}`);
+      },
+    });
+
+    expect(summary.published).toEqual([]);
+    expect(summary.skipped.map((p) => `${p.name}@${p.version}`)).toEqual([
+      '@herita/archive-format@1.1.0',
+    ]);
+    expect(createdTags).toEqual(['@herita/archive-format@1.1.0']);
   });
 
   it('detects package that landed on npm after a transient error and skips redundant republish', async () => {
@@ -515,6 +555,10 @@ describe('publishPackagesSequentially', () => {
           };
         }
         if (cmd === 'git' && args[0] === 'rev-parse') {
+          // 既に公開済みの archive-format@1.1.0 はタグ作成済み、新規2件は未作成として振る舞う
+          if (args.includes('refs/tags/@herita/archive-format@1.1.0')) {
+            return { code: 0, stdout: 'deadbeef\n', stderr: '' };
+          }
           return { code: 1, stdout: '', stderr: '' };
         }
         if (cmd === 'git' && args[0] === 'tag') {
