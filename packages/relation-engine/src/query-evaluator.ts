@@ -13,6 +13,8 @@ import {
   resolveFieldType,
 } from '@herita/archive-format';
 
+import { compareParsedDecimalKeys, parseDecimalKey } from './decimal-key.ts';
+
 const TEMPORAL_COMPARE_TYPES = new Set<CanonicalFieldType>([
   'date',
   'time',
@@ -226,6 +228,11 @@ const compareScalar = (
   const tryNumeric =
     typeof right === 'number' || (fieldType !== null && NUMERIC_COMPARE_TYPES.has(fieldType));
   if (tryNumeric) {
+    const ld = parseDecimalKey(leftRaw);
+    const rd = parseDecimalKey(right as string | number);
+    if (ld !== null && rd !== null) {
+      return compareParsedDecimalKeys(ld, rd);
+    }
     const ln = parseFiniteNumber(leftRaw);
     const rn = parseFiniteNumber(right as string | number);
     if (ln !== null && rn !== null) {
@@ -363,12 +370,18 @@ export const sortRecordsByClauses = (
           cmp = aVal === bVal ? 0 : aVal < bVal ? -1 : 1;
         }
       } else if (fieldType !== null && NUMERIC_COMPARE_TYPES.has(fieldType)) {
-        const an = parseFiniteNumber(aVal);
-        const bn = parseFiniteNumber(bVal);
-        if (an !== null && bn !== null) {
-          cmp = an === bn ? 0 : an < bn ? -1 : 1;
+        const ad = parseDecimalKey(aVal);
+        const bd = parseDecimalKey(bVal);
+        if (ad !== null && bd !== null) {
+          cmp = compareParsedDecimalKeys(ad, bd);
         } else {
-          cmp = aVal.localeCompare(bVal);
+          const an = parseFiniteNumber(aVal);
+          const bn = parseFiniteNumber(bVal);
+          if (an !== null && bn !== null) {
+            cmp = an === bn ? 0 : an < bn ? -1 : 1;
+          } else {
+            cmp = aVal.localeCompare(bVal);
+          }
         }
       } else {
         cmp = aVal === bVal ? 0 : aVal < bVal ? -1 : 1;

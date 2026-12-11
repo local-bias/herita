@@ -1,7 +1,25 @@
-import type { StoredRecord } from '@herita/archive-core';
-import type { NormalizedField, RelationFilterExpr } from '@herita/archive-format';
+import {
+  buildArchiveBundle,
+  MemoryArchiveSource,
+  openArchive,
+  type StoredRecord,
+} from '@herita/archive-core';
+import {
+  ARCHIVE_FORMAT_VERSION,
+  type ArchiveRelation,
+  type NormalizedField,
+  type RelationFilterExpr,
+} from '@herita/archive-format';
 import { describe, expect, it } from 'vitest';
-import { evaluateRelationFilter, sortRecordsByClauses } from './index.ts';
+import {
+  compareParsedDecimalKeys,
+  evaluateRelationFilter,
+  normalizeDecimalKey,
+  parseDecimalKey,
+  resolveLookupRelation,
+  resolveRelatedRecordsRelation,
+  sortRecordsByClauses,
+} from './index.ts';
 
 describe('relation-engine generic filter evaluator & sorter', () => {
   const schemaFields: NormalizedField[] = [
@@ -261,5 +279,203 @@ describe('relation-engine generic filter evaluator & sorter', () => {
       rangeFields
     );
     expect(sorted.map((r) => r.recordId)).toEqual(['2', '1']);
+  });
+
+  it('normalizes numeric keys with arbitrary decimal precision and avoids notation-dependent or float64-rounded resolution', async () => {
+    expect(normalizeDecimalKey('1')).toBe(normalizeDecimalKey('1.0'));
+    expect(normalizeDecimalKey('01.00')).toBe(normalizeDecimalKey('+1e0'));
+    expect(normalizeDecimalKey('-0.0')).toBe(normalizeDecimalKey('0'));
+    expect(normalizeDecimalKey('9007199254740993')).not.toBe(
+      normalizeDecimalKey('9007199254740992')
+    );
+    expect(normalizeDecimalKey('9007199254740993.00')).toBe(
+      normalizeDecimalKey('9007199254740993')
+    );
+    expect(normalizeDecimalKey('0x10')).toBeNull();
+    expect(
+      compareParsedDecimalKeys(
+        parseDecimalKey('9007199254740992')!,
+        parseDecimalKey('9007199254740993')!
+      )
+    ).toBe(-1);
+
+    // フィルター・ソートでも 53bit 超の数値を丸めずに区別する
+    const bigNumFields: NormalizedField[] = [{ code: 'code', label: '数値コード', type: 'number' }];
+    const recBigA = makeRec('1', { code: '9007199254740992' });
+    const recBigB = makeRec('2', { code: '9007199254740993' });
+    expect(
+      evaluateRelationFilter(
+        recBigA,
+        { op: 'eq', fieldCode: 'code', value: '9007199254740993' },
+        bigNumFields
+      )
+    ).toBe(false);
+    expect(
+      evaluateRelationFilter(
+        recBigB,
+        { op: 'eq', fieldCode: 'code', value: '9007199254740993.0' },
+        bigNumFields
+      )
+    ).toBe(true);
+    expect(
+      sortRecordsByClauses(
+        [recBigB, recBigA],
+        [{ fieldCode: 'code', direction: 'asc' }],
+        bigNumFields
+      ).map((r) => r.recordId)
+    ).toEqual(['1', '2']);
+
+    // ルックアップ / 関連レコード一覧で "1" vs "1.0" の曖昧さ検出と 53bit 超数値の誤照合防止を検証
+    const lookupRelation: ArchiveRelation = {
+      id: 'rel-num-lookup',
+      type: 'lookup',
+      cardinality: 'one',
+      source: { archiveCollectionId: 'c001', fieldCode: 'ref_code' },
+      targets: [
+        {
+          sourceSystem: 'generic',
+          sourceSystemId: 'example',
+          sourceCollectionId: 'master',
+          namespace: null,
+          archiveCollectionId: 'c002',
+          status: 'included',
+          key: { kind: 'field', fieldCode: 'num_key' },
+        },
+      ],
+    };
+    const relatedRelation: ArchiveRelation = {
+      id: 'rel-num-related',
+      type: 'relatedRecords',
+      source: { archiveCollectionId: 'c001' },
+      targets: [
+        {
+          sourceSystem: 'generic',
+          sourceSystemId: 'example',
+          sourceCollectionId: 'master',
+          namespace: null,
+          archiveCollectionId: 'c002',
+          status: 'included',
+        },
+      ],
+      join: [
+        {
+          sourceKey: { kind: 'field', fieldCode: 'ref_code' },
+          targetKey: { kind: 'field', fieldCode: 'num_key' },
+        },
+      ],
+    };
+
+    const built = await buildArchiveBundle({
+      archiveId: 'herita-numeric-key-test',
+      generator: { name: 'test', version: '1.1.0' },
+      createdAt: '2026-06-01T10:00:00.000Z',
+      source: {
+        system: 'generic',
+        sourceSystemId: 'example',
+        origin: 'https://example.invalid',
+        namespace: null,
+        executedBy: { id: 'u1', name: 'Tester' },
+      },
+      rootArchiveCollectionId: 'c001',
+      collections: [
+        {
+          archiveCollectionId: 'c001',
+          sourceCollectionId: 'orders',
+          name: 'Orders',
+          isRoot: true,
+          accessScope: 'full',
+          includeAttachments: false,
+          normalizedSchema: {
+            formatVersion: ARCHIVE_FORMAT_VERSION,
+            archiveCollectionId: 'c001',
+            sourceSystem: 'generic',
+            sourceSystemId: 'example',
+            sourceCollectionId: 'orders',
+            namespace: null,
+            name: 'Orders',
+            revision: '1',
+            fields: [{ code: 'ref_code', label: 'Ref', type: 'reference' }],
+          },
+          records: [
+            { recordId: 'o1', fields: { ref_code: '1' } },
+            { recordId: 'o2', fields: { ref_code: '1.0' } },
+            { recordId: 'o3', fields: { ref_code: '9007199254740993' } },
+            { recordId: 'o4', fields: { ref_code: '9007199254740995' } },
+          ],
+        },
+        {
+          archiveCollectionId: 'c002',
+          sourceCollectionId: 'master',
+          name: 'Master',
+          accessScope: 'full',
+          includeAttachments: false,
+          normalizedSchema: {
+            formatVersion: ARCHIVE_FORMAT_VERSION,
+            archiveCollectionId: 'c002',
+            sourceSystem: 'generic',
+            sourceSystemId: 'example',
+            sourceCollectionId: 'master',
+            namespace: null,
+            name: 'Master',
+            revision: '1',
+            fields: [{ code: 'num_key', label: 'NumKey', type: 'number' }],
+          },
+          records: [
+            { recordId: 'm1', fields: { num_key: '1' } },
+            { recordId: 'm2', fields: { num_key: '1.0' } },
+            { recordId: 'm3', fields: { num_key: '9007199254740992' } },
+            { recordId: 'm4', fields: { num_key: '9007199254740995.00' } },
+          ],
+        },
+      ],
+      relations: [lookupRelation, relatedRelation],
+    });
+
+    const opened = await openArchive(
+      new MemoryArchiveSource(Object.fromEntries(built.entries.entries()), 'num-key-test')
+    );
+    try {
+      const orders = opened.getCollection('c001')!.reader;
+
+      // "1" でも "1.0" でも候補 m1・m2 の両方が集まり、一意にならず ambiguous となること
+      const resOne = resolveLookupRelation(opened, lookupRelation, orders.getRecordById('o1')!);
+      expect(resOne.status).toBe('ambiguous');
+      expect(resOne.ambiguousRecordIds.sort()).toEqual(['m1', 'm2']);
+
+      const resOnePointZero = resolveLookupRelation(
+        opened,
+        lookupRelation,
+        orders.getRecordById('o2')!
+      );
+      expect(resOnePointZero.status).toBe('ambiguous');
+      expect(resOnePointZero.ambiguousRecordIds.sort()).toEqual(['m1', 'm2']);
+
+      // 9007199254740993 が丸めにより 9007199254740992 (m3) に誤一致しないこと
+      const resBigMiss = resolveLookupRelation(opened, lookupRelation, orders.getRecordById('o3')!);
+      expect(resBigMiss.status).toBe('not_found');
+      expect(resBigMiss.targetRecord).toBeNull();
+
+      // 9007199254740995 が表記違いの 9007199254740995.00 (m4) へ正確に解決すること
+      const resBigHit = resolveLookupRelation(opened, lookupRelation, orders.getRecordById('o4')!);
+      expect(resBigHit.status).toBe('resolved');
+      expect(resBigHit.targetRecord?.recordId).toBe('m4');
+
+      // relatedRecords 結合でも同様に全候補収集と高精度一致が行われること
+      const relOne = resolveRelatedRecordsRelation(
+        opened,
+        relatedRelation,
+        orders.getRecordById('o1')!
+      );
+      expect(relOne.records.map((r) => r.recordId).sort()).toEqual(['m1', 'm2']);
+
+      const relBigMiss = resolveRelatedRecordsRelation(
+        opened,
+        relatedRelation,
+        orders.getRecordById('o3')!
+      );
+      expect(relBigMiss.records).toHaveLength(0);
+    } finally {
+      await opened.closeAsync();
+    }
   });
 });

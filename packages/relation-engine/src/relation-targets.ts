@@ -1,6 +1,8 @@
-import type { LoadedArchiveCollection, OpenedArchive } from '@herita/archive-core';
+import type { LoadedArchiveCollection, OpenedArchive, StoredRecord } from '@herita/archive-core';
 import {
   type CanonicalFieldType,
+  type CanonicalFieldValue,
+  type CanonicalSubtableRow,
   type NormalizedField,
   type NormalizedSubtableField,
   type ParsedRelationKeyRef,
@@ -8,6 +10,7 @@ import {
   type RelationTarget,
   resolveFieldType,
 } from '@herita/archive-format';
+import { normalizeDecimalKey } from './decimal-key.ts';
 
 /** 数値として照合を再試行する型（文字列キー "1" と数値 1.0 等を同一視するため） */
 const NUMERIC_KEY_TYPES = new Set<CanonicalFieldType>([
@@ -92,10 +95,126 @@ export const isUsableKeyRef = (
 ): key is Exclude<ParsedRelationKeyRef, { kind: '$unsupported' }> =>
   key !== undefined && key.kind !== '$unsupported';
 
+const isRecordObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
+const extractNumericRawStrings = (value: CanonicalFieldValue | undefined): string[] => {
+  if (value === null || value === undefined) return [];
+  if (typeof value === 'string') return value.length > 0 ? [value] : [];
+  if (typeof value === 'number') return Number.isFinite(value) ? [String(value)] : [];
+  if (Array.isArray(value)) {
+    const out: string[] = [];
+    for (const item of value) {
+      out.push(...extractNumericRawStrings(item as CanonicalFieldValue));
+    }
+    return out;
+  }
+  if (isRecordObject(value)) {
+    const obj = value as Record<string, unknown>;
+    if (typeof obj.amount === 'string' && obj.amount.length > 0) {
+      return [obj.amount];
+    }
+    if (typeof obj.amount === 'number' && Number.isFinite(obj.amount)) {
+      return [String(obj.amount)];
+    }
+    if (typeof obj.key === 'string' && obj.key.length > 0) {
+      return [obj.key];
+    }
+  }
+  return [];
+};
+
+const extractFieldNumericCandidatesForScope = (
+  record: StoredRecord,
+  fieldCode: string,
+  scope: { topLevelOnly?: boolean; subtableCode?: string }
+): string[] => {
+  if (scope.subtableCode !== undefined) {
+    const raw = record.fields[scope.subtableCode];
+    if (!Array.isArray(raw)) return [];
+    const out: string[] = [];
+    for (const row of raw) {
+      if (!isRecordObject(row) || !isRecordObject((row as Partial<CanonicalSubtableRow>).fields)) {
+        continue;
+      }
+      const rowFields = (row as CanonicalSubtableRow).fields;
+      if (fieldCode in rowFields) {
+        out.push(...extractNumericRawStrings(rowFields[fieldCode]));
+      }
+    }
+    return out;
+  }
+
+  const out: string[] = [];
+  if (fieldCode in record.fields) {
+    out.push(...extractNumericRawStrings(record.fields[fieldCode]));
+  }
+  if (scope.topLevelOnly) {
+    return out;
+  }
+  for (const fieldVal of Object.values(record.fields)) {
+    if (!Array.isArray(fieldVal)) continue;
+    for (const row of fieldVal) {
+      if (!isRecordObject(row) || !isRecordObject((row as Partial<CanonicalSubtableRow>).fields)) {
+        continue;
+      }
+      const rowFields = (row as CanonicalSubtableRow).fields;
+      if (fieldCode in rowFields) {
+        out.push(...extractNumericRawStrings(rowFields[fieldCode]));
+      }
+    }
+  }
+  return out;
+};
+
+const findRecordIdsInScope = (
+  collection: LoadedArchiveCollection,
+  fieldCode: string,
+  value: string,
+  scope: { topLevelOnly?: boolean; subtableCode?: string },
+  isNumeric: boolean
+): string[] => {
+  const targetNormalized = isNumeric ? normalizeDecimalKey(value) : null;
+  if (!isNumeric || targetNormalized === null) {
+    return collection.reader.findRecordIdsByFieldValue(fieldCode, value, {
+      ...scope,
+      numeric: false,
+    });
+  }
+
+  // 文字列一致と数値索引一致の双方から全候補を収集し、任意精度の十進正規化値で厳密に絞り込む
+  const candidateIds = new Set<string>(
+    collection.reader.findRecordIdsByFieldValue(fieldCode, value, {
+      ...scope,
+      numeric: false,
+    })
+  );
+  const parsedNum = Number(value.trim());
+  if (Number.isFinite(parsedNum)) {
+    for (const id of collection.reader.findRecordIdsByFieldValue(fieldCode, parsedNum, {
+      ...scope,
+      numeric: true,
+    })) {
+      candidateIds.add(id);
+    }
+  }
+  if (candidateIds.size === 0) return [];
+
+  const records = collection.reader.getRecordsByIds([...candidateIds]);
+  const matchedIds: string[] = [];
+  for (const record of records) {
+    const rawValues = extractFieldNumericCandidatesForScope(record, fieldCode, scope);
+    if (rawValues.some((raw) => normalizeDecimalKey(raw) === targetNormalized)) {
+      matchedIds.push(record.recordId);
+    }
+  }
+  return matchedIds;
+};
+
 /**
  * キー参照に従って参照先コレクションから一致レコードIDを検索する。
  * - `record_id`: `records.record_id`（主キー）で照合
- * - `field`: フィールド値で照合（数値系フィールドは数値としても再照合）
+ * - `field`: フィールド値で照合（数値系フィールドは任意精度の十進表現で正規化し、全候補を収集して一致判定）
  */
 export const findRecordIdsByKey = (
   collection: LoadedArchiveCollection,
@@ -106,19 +225,68 @@ export const findRecordIdsByKey = (
   if (key.kind === 'record_id') {
     return collection.reader.findRecordIdsByRecordId(value);
   }
-  const ids = collection.reader.findRecordIdsByFieldValue(key.fieldCode, value, {
-    topLevelOnly: options.topLevelOnly,
-    ...(key.subtableCode !== undefined ? { subtableCode: key.subtableCode } : {}),
-    numeric: false,
-  });
-  const schema = findFieldSchema(collection.schema.fields, key.fieldCode, key.subtableCode);
-  const isNumeric = schema !== undefined && NUMERIC_KEY_TYPES.has(resolveFieldType(schema.type));
-  if (ids.length > 0 || !isNumeric || value.trim() === '' || !Number.isFinite(Number(value))) {
-    return ids;
+
+  const isNumericField = (field: NormalizedSubtableField | undefined): boolean =>
+    field !== undefined && NUMERIC_KEY_TYPES.has(resolveFieldType(field.type));
+
+  if (key.subtableCode !== undefined) {
+    const schema = findFieldSchema(collection.schema.fields, key.fieldCode, key.subtableCode);
+    return findRecordIdsInScope(
+      collection,
+      key.fieldCode,
+      value,
+      { subtableCode: key.subtableCode },
+      isNumericField(schema)
+    );
   }
-  return collection.reader.findRecordIdsByFieldValue(key.fieldCode, Number(value), {
-    topLevelOnly: options.topLevelOnly,
-    ...(key.subtableCode !== undefined ? { subtableCode: key.subtableCode } : {}),
-    numeric: true,
-  });
+
+  const topLevelSchema = collection.schema.fields.find((f) => f.code === key.fieldCode);
+  if (options.topLevelOnly) {
+    return findRecordIdsInScope(
+      collection,
+      key.fieldCode,
+      value,
+      { topLevelOnly: true },
+      isNumericField(topLevelSchema)
+    );
+  }
+
+  const subtableMatches: Array<{ subtableCode: string; schema: NormalizedSubtableField }> = [];
+  for (const f of collection.schema.fields) {
+    if (resolveFieldType(f.type) === 'subtable' && f.subtableFields) {
+      const sub = f.subtableFields.find((sf) => sf.code === key.fieldCode);
+      if (sub) {
+        subtableMatches.push({ subtableCode: f.code, schema: sub });
+      }
+    }
+  }
+
+  if (!topLevelSchema && subtableMatches.length === 0) {
+    return findRecordIdsInScope(collection, key.fieldCode, value, { topLevelOnly: false }, false);
+  }
+
+  const resultIds = new Set<string>();
+  if (topLevelSchema) {
+    for (const id of findRecordIdsInScope(
+      collection,
+      key.fieldCode,
+      value,
+      { topLevelOnly: true },
+      isNumericField(topLevelSchema)
+    )) {
+      resultIds.add(id);
+    }
+  }
+  for (const sm of subtableMatches) {
+    for (const id of findRecordIdsInScope(
+      collection,
+      key.fieldCode,
+      value,
+      { subtableCode: sm.subtableCode },
+      isNumericField(sm.schema)
+    )) {
+      resultIds.add(id);
+    }
+  }
+  return [...resultIds];
 };
