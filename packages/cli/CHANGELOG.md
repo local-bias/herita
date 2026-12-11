@@ -1,5 +1,19 @@
 # @herita/cli
 
+## 1.2.0
+
+### Minor Changes
+
+- `export` コマンドに CSV 式無害化を無効化する `--raw-csv` オプションを追加しました（既定では式インジェクション対策が有効）。
+- `inspect --json` 出力に `warnings` を含めるようにしました。
+- 標準出力・標準エラー出力の端末制御文字サニタイズ、`EPIPE` の正常終了処理、`sample` の原子的書き込み、`O_NOFOLLOW`・`BigIntStats` inode 比較・`--out ''` / ディレクトリ検証などの堅牢性を強化しました。
+
+### Patch Changes
+
+- Updated dependencies
+  - @herita/archive-core@1.3.0
+  - @herita/archive-format@1.1.1
+
 ## 1.1.1
 
 ### Patch Changes

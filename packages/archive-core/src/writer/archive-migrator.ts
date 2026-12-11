@@ -64,7 +64,7 @@ declare const __HERITA_ARCHIVE_CORE_VERSION__: string | undefined;
 const DEFAULT_MIGRATOR_GENERATOR = {
   name: 'herita-migrator',
   version:
-    typeof __HERITA_ARCHIVE_CORE_VERSION__ === 'string' ? __HERITA_ARCHIVE_CORE_VERSION__ : '1.2.1',
+    typeof __HERITA_ARCHIVE_CORE_VERSION__ === 'string' ? __HERITA_ARCHIVE_CORE_VERSION__ : '1.3.0',
 } as const;
 
 const attachmentLookupKey = (parts: {
