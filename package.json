@@ -1,7 +1,6 @@
 {
   "name": "herita",
   "private": true,
-  "version": "1.1.0",
   "description": "Open-source portable business data archive format, core libraries, CLI, local MCP server, and offline-first viewer.",
   "license": "MIT",
   "type": "module",
@@ -23,6 +22,8 @@
     "build:offline": "pnpm --filter @herita/archive-viewer build:offline",
     "build": "pnpm run build:packages && pnpm run build:viewer",
     "verify:build": "node ./apps/archive-viewer/scripts/verify-build-artifacts.mjs",
+    "generate:licenses": "node ./scripts/generate-third-party-licenses.mjs",
+    "verify:licenses": "node ./scripts/generate-third-party-licenses.mjs --check",
     "emit:schemas": "pnpm --filter @herita/archive-format emit:schemas",
     "cli": "node ./packages/cli/bin/herita.mjs",
     "mcp": "node ./packages/mcp/bin/herita-mcp.mjs",

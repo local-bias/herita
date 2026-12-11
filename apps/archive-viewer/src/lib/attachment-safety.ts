@@ -1,116 +1,88 @@
-export type AttachmentPreviewKind = 'image' | 'text' | 'pdf' | 'download-only';
+import {
+  type AttachmentPreviewKind,
+  classifyAttachmentPreview,
+  type OpenedArchive,
+  type ReadAttachmentResult,
+  type StoredAttachment,
+  verifyAttachmentMagicBytes,
+} from '@herita/archive-core';
 
-const SAFE_IMAGE_MIMES = new Set([
-  'image/png',
-  'image/jpeg',
-  'image/jpg',
-  'image/gif',
-  'image/webp',
-]);
-const SAFE_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp']);
+export { type AttachmentPreviewKind, classifyAttachmentPreview, verifyAttachmentMagicBytes };
 
-const SAFE_TEXT_MIMES = new Set(['text/plain', 'text/csv', 'text/markdown', 'application/json']);
-const SAFE_TEXT_EXTS = new Set(['txt', 'csv', 'tsv', 'json', 'md', 'log']);
+type CachedAttachmentEntry = {
+  promise: Promise<ReadAttachmentResult>;
+  bytes: number;
+};
 
-const DANGEROUS_EXTS = new Set([
-  'html',
-  'htm',
-  'xhtml',
-  'svg',
-  'svgz',
-  'xml',
-  'js',
-  'mjs',
-  'cjs',
-  'exe',
-  'bat',
-  'cmd',
-  'sh',
-  'ps1',
-  'msi',
-  'dmg',
-  'pkg',
-]);
+const MAX_CACHED_ATTACHMENTS_PER_ARCHIVE = 50;
+const MAX_CACHED_BYTES_PER_ARCHIVE = 32 * 1024 * 1024;
+const MAX_SINGLE_CACHED_ATTACHMENT_BYTES = 8 * 1024 * 1024;
 
-const getExtension = (fileName: string): string => {
-  const lastDot = fileName.lastIndexOf('.');
-  if (lastDot <= 0 || lastDot === fileName.length - 1) return '';
-  return fileName.slice(lastDot + 1).toLowerCase();
+const attachmentReadCache = new WeakMap<OpenedArchive, Map<string, CachedAttachmentEntry>>();
+
+const evictAttachmentCache = (perArchive: Map<string, CachedAttachmentEntry>): void => {
+  let totalBytes = 0;
+  for (const entry of perArchive.values()) {
+    totalBytes += entry.bytes;
+  }
+  for (const [key, entry] of perArchive) {
+    if (
+      perArchive.size <= MAX_CACHED_ATTACHMENTS_PER_ARCHIVE &&
+      totalBytes <= MAX_CACHED_BYTES_PER_ARCHIVE
+    ) {
+      break;
+    }
+    perArchive.delete(key);
+    totalBytes -= entry.bytes;
+  }
 };
 
 /**
- * 添付ファイルのプレビュー可否を MIME タイプと拡張子の両面から安全判定する。
- * - HTML / SVG / 実行可能ファイルは XSS・任意実行を防ぐため常に `download-only` とする
- * - 画像（PNG/JPEG/GIF/WebP）・プレーンテキスト・PDF のみインラインプレビューを許可する
+ * 同一アーカイブ・同一添付の読み込みと SHA-256 検証結果を上限付き LRU キャッシュする。
+ * レンダーや進捗更新のたびにインライン画像の再読込・SHA 再計算が走るのを防ぎつつ、
+ * 大量閲覧時のメモリ無制限増加を防止する。
  */
-export const classifyAttachmentPreview = (
-  fileName: string,
-  mimeType: string | null | undefined
-): AttachmentPreviewKind => {
-  const ext = getExtension(fileName);
-  const mime = (mimeType ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
-
-  if (
-    DANGEROUS_EXTS.has(ext) ||
-    mime === 'text/html' ||
-    mime === 'application/xhtml+xml' ||
-    mime === 'image/svg+xml' ||
-    mime.includes('javascript')
-  ) {
-    return 'download-only';
+export const readAttachmentCached = (
+  archive: OpenedArchive,
+  archiveCollectionId: string,
+  attachment: StoredAttachment
+): Promise<ReadAttachmentResult> => {
+  let perArchive = attachmentReadCache.get(archive);
+  if (!perArchive) {
+    perArchive = new Map();
+    attachmentReadCache.set(archive, perArchive);
   }
-
-  if (SAFE_IMAGE_MIMES.has(mime) || (mime === '' && SAFE_IMAGE_EXTS.has(ext))) {
-    return 'image';
+  const cacheKey = `${archiveCollectionId}\0${attachment.attachmentId}`;
+  const existing = perArchive.get(cacheKey);
+  if (existing) {
+    // LRU 順序を更新
+    perArchive.delete(cacheKey);
+    perArchive.set(cacheKey, existing);
+    return existing.promise;
   }
-
-  if (mime === 'application/pdf' || (mime === '' && ext === 'pdf')) {
-    return 'pdf';
-  }
-
-  if (SAFE_TEXT_MIMES.has(mime) || (mime === '' && SAFE_TEXT_EXTS.has(ext))) {
-    return 'text';
-  }
-
-  return 'download-only';
-};
-
-const matchesPrefix = (bytes: Uint8Array, prefix: readonly number[]): boolean => {
-  if (bytes.byteLength < prefix.length) return false;
-  for (let i = 0; i < prefix.length; i++) {
-    if (bytes[i] !== prefix[i]) return false;
-  }
-  return true;
-};
-
-/**
- * インラインプレビュー対象のバイナリ先頭マジックバイトを検証する。
- * 拡張子・MIME偽装ファイルがプレビューされるのを防ぐ。
- */
-export const verifyAttachmentMagicBytes = (
-  kind: AttachmentPreviewKind,
-  bytes: Uint8Array
-): boolean => {
-  if (kind === 'pdf') {
-    // %PDF-
-    return matchesPrefix(bytes, [0x25, 0x50, 0x44, 0x46, 0x2d]);
-  }
-  if (kind === 'image') {
-    const isPng = matchesPrefix(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-    const isJpeg = matchesPrefix(bytes, [0xff, 0xd8, 0xff]);
-    const isGif =
-      matchesPrefix(bytes, [0x47, 0x49, 0x46, 0x38, 0x37, 0x61]) ||
-      matchesPrefix(bytes, [0x47, 0x49, 0x46, 0x38, 0x39, 0x61]);
-    const isWebp =
-      bytes.byteLength >= 12 &&
-      matchesPrefix(bytes, [0x52, 0x49, 0x46, 0x46]) &&
-      bytes[8] === 0x57 &&
-      bytes[9] === 0x45 &&
-      bytes[10] === 0x42 &&
-      bytes[11] === 0x50;
-    return isPng || isJpeg || isGif || isWebp;
-  }
-  return true;
+  const entry: CachedAttachmentEntry = {
+    promise: Promise.resolve() as unknown as Promise<ReadAttachmentResult>,
+    bytes: 0,
+  };
+  const promise = archive
+    .readAttachment(archiveCollectionId, attachment)
+    .then((result) => {
+      if (result.bytes.byteLength > MAX_SINGLE_CACHED_ATTACHMENT_BYTES) {
+        perArchive?.delete(cacheKey);
+      } else {
+        entry.bytes = result.bytes.byteLength;
+        evictAttachmentCache(perArchive!);
+      }
+      return result;
+    })
+    .catch((error) => {
+      perArchive?.delete(cacheKey);
+      throw error;
+    });
+  entry.promise = promise;
+  perArchive.set(cacheKey, entry);
+  evictAttachmentCache(perArchive);
+  return promise;
 };
 
 export const formatBytes = (bytes: number | null | undefined): string => {

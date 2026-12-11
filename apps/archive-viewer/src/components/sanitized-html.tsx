@@ -1,6 +1,10 @@
 import type { OpenedArchive, StoredAttachment } from '@herita/archive-core';
 import { useEffect, useRef } from 'react';
-import { classifyAttachmentPreview, verifyAttachmentMagicBytes } from '@/lib/attachment-safety.ts';
+import {
+  classifyAttachmentPreview,
+  readAttachmentCached,
+  verifyAttachmentMagicBytes,
+} from '@/lib/attachment-safety.ts';
 import { renderSanitizedRichText } from '@/lib/html-sanitizer.ts';
 import { renderMarkdownToSafeHtml } from '@/lib/markdown-renderer.ts';
 
@@ -133,7 +137,8 @@ export const SanitizedHtml = ({
         return;
       }
       try {
-        const res = await inlineAttachments.archive.readAttachment(
+        const res = await readAttachmentCached(
+          inlineAttachments.archive,
           inlineAttachments.archiveCollectionId,
           att
         );

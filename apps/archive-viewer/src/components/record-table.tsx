@@ -56,7 +56,7 @@ const OPERATOR_LABELS: Record<RecordFilterOperator, string> = {
   is_not_empty: 'が空でない',
 };
 
-type FilterDraft = {
+export type FilterDraft = {
   id: string;
   fieldCode: string;
   operator: RecordFilterOperator;
@@ -69,34 +69,76 @@ type FilterDraft = {
  */
 const RECORD_ID_COLUMN_KEY = '\u0000record_id';
 
+export type RecordTableState = {
+  search: string;
+  filters: FilterDraft[];
+  showFilterBar: boolean;
+  sort: RecordSortSpec;
+  page: number;
+  visibleColumns: string[];
+};
+
+export const createDefaultRecordTableState = (
+  collection: LoadedArchiveCollection
+): RecordTableState => ({
+  search: '',
+  filters: [],
+  showFilterBar: false,
+  sort: {
+    fieldCode: RECORD_ID_COLUMN_KEY,
+    direction: 'desc',
+    fieldType: 'record_id',
+  },
+  page: 0,
+  visibleColumns: resolveDefaultListColumns(collection.schema.fields, collection.views),
+});
+
 export const RecordTable = ({
   collection,
   timezone,
   locale,
+  state,
+  onStateChange,
   onSelectRecord,
 }: {
   collection: LoadedArchiveCollection;
   timezone?: string;
   locale?: string;
+  state: RecordTableState;
+  onStateChange: (updater: (prev: RecordTableState) => RecordTableState) => void;
   onSelectRecord: (recordId: string) => void;
 }) => {
   const captionId = useId();
-  const [search, setSearch] = useState('');
-  const [filters, setFilters] = useState<FilterDraft[]>([]);
-  const [showFilterBar, setShowFilterBar] = useState(false);
-  const [sort, setSort] = useState<RecordSortSpec>({
-    fieldCode: RECORD_ID_COLUMN_KEY,
-    direction: 'desc',
-    fieldType: 'record_id',
-  });
+  const { search, filters, showFilterBar, sort, page, visibleColumns } = state;
   const [sortAnnouncement, setSortAnnouncement] = useState('');
-  const [page, setPage] = useState(0);
+
+  const setSearch = (next: string) => onStateChange((prev) => ({ ...prev, search: next }));
+  const setFilters = (updater: FilterDraft[] | ((prev: FilterDraft[]) => FilterDraft[])) =>
+    onStateChange((prev) => ({
+      ...prev,
+      filters: typeof updater === 'function' ? updater(prev.filters) : updater,
+    }));
+  const setShowFilterBar = (updater: boolean | ((prev: boolean) => boolean)) =>
+    onStateChange((prev) => ({
+      ...prev,
+      showFilterBar: typeof updater === 'function' ? updater(prev.showFilterBar) : updater,
+    }));
+  const setSort = (next: RecordSortSpec) => onStateChange((prev) => ({ ...prev, sort: next }));
+  const setPage = (updater: number | ((prev: number) => number)) =>
+    onStateChange((prev) => ({
+      ...prev,
+      page: typeof updater === 'function' ? updater(prev.page) : updater,
+    }));
+  const setVisibleColumns = (updater: string[] | ((prev: string[]) => string[])) =>
+    onStateChange((prev) => ({
+      ...prev,
+      visibleColumns: typeof updater === 'function' ? updater(prev.visibleColumns) : updater,
+    }));
 
   const defaultColumns = useMemo(
     () => resolveDefaultListColumns(collection.schema.fields, collection.views),
     [collection.schema.fields, collection.views]
   );
-  const [visibleColumns, setVisibleColumns] = useState<string[]>(defaultColumns);
 
   const fieldByCode = useMemo(() => {
     const map = new Map(collection.schema.fields.map((f) => [f.code, f]));
@@ -219,7 +261,7 @@ export const RecordTable = ({
                   setSearch('');
                   setPage(0);
                 }}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground cursor-pointer"
+                className="absolute right-1.5 top-1/2 flex size-7 -translate-y-1/2 items-center justify-center rounded text-muted-foreground hover:text-foreground cursor-pointer"
               >
                 <X className="size-3.5" />
               </button>
@@ -447,7 +489,7 @@ export const RecordTable = ({
 
       {/* 件数バー */}
       <div className="flex flex-wrap items-center justify-between gap-2 text-body-sm text-muted-foreground">
-        <div>
+        <div aria-live="polite" aria-atomic="true">
           表示中:{' '}
           <strong className="font-semibold text-foreground tabular-nums">
             {queryResult.total.toLocaleString()}

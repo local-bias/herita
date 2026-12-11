@@ -41,6 +41,12 @@ const renderLinksAndFormatting = (segment: string): string => {
     }
   };
 
+  const lastLinkBoundary = segment.lastIndexOf('](');
+  if (lastLinkBoundary === -1) {
+    flushText(segment.length);
+    return out;
+  }
+
   while (i < segment.length) {
     const isImage = segment[i] === '!' && segment[i + 1] === '[';
     const isLink = segment[i] === '[';
@@ -51,16 +57,21 @@ const renderLinksAndFormatting = (segment: string): string => {
 
     const labelStart = isImage ? i + 2 : i + 1;
     const labelEnd = segment.indexOf(']', labelStart);
-    if (labelEnd === -1 || segment[labelEnd + 1] !== '(') {
-      i++;
+    if (labelEnd === -1 || labelEnd > lastLinkBoundary) {
+      // 以降にリンク終端 `](` が存在しないため、残りはすべて通常テキストとして終了する（O(N) 保証）
+      break;
+    }
+    if (segment[labelEnd + 1] !== '(') {
+      // i〜labelEnd 間の任意の `[` は同一の labelEnd にしか到達せずリンクにならないため一括スキップする
+      i = labelEnd + 1;
       continue;
     }
 
     const urlStart = labelEnd + 2;
     const urlEnd = segment.indexOf(')', urlStart);
     if (urlEnd === -1) {
-      i++;
-      continue;
+      // 以降に `)` が存在しないため終了する
+      break;
     }
 
     const rawLabel = segment.slice(labelStart, labelEnd);

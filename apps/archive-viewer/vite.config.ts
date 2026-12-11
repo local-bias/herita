@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import tailwindcss from '@tailwindcss/vite';
@@ -15,7 +16,18 @@ const generateOfflineServiceWorkerPlugin = (): Plugin => ({
   apply: 'build',
   writeBundle(options, bundle) {
     const outDir = options.dir ? resolve(options.dir) : resolve(__dirname, 'dist');
-    const buildId = `herita-viewer-${Date.now()}`;
+    const hash = createHash('sha256');
+    for (const [fileName, output] of Object.entries(bundle).sort(([a], [b]) =>
+      a < b ? -1 : a > b ? 1 : 0
+    )) {
+      hash.update(fileName);
+      if (output.type === 'chunk') {
+        hash.update(output.code);
+      } else {
+        hash.update(typeof output.source === 'string' ? output.source : Buffer.from(output.source));
+      }
+    }
+    const buildId = `herita-viewer-${hash.digest('hex').slice(0, 12)}`;
     const precacheUrls = new Set<string>([
       './',
       './index.html',
@@ -62,14 +74,25 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
   if (url.pathname.includes('/downloads/')) return;
 
-  // HTML ナビゲーションは Network-First（オンライン時は最新版を取得し、オフライン時はキャッシュへフォールバック）
-  if (req.mode === 'navigate' || req.headers.get('accept')?.includes('text/html')) {
+  // HTML ナビゲーションはスコープルートのみ Network-First で ./index.html を更新し、それ以外は素通りさせる
+  if (req.mode === 'navigate') {
+    const scopePath = new URL(self.registration.scope).pathname;
+    const isScopeRoot =
+      url.pathname === scopePath ||
+      url.pathname === \`\${scopePath}index.html\`;
+    if (!isScopeRoot) return;
     event.respondWith(
       fetch(req)
         .then((res) => {
-          if (res.ok && res.type === 'basic') {
+          const contentType = (res.headers.get('content-type') || '').toLowerCase();
+          if (res.status === 200 && res.type === 'basic' && contentType.includes('text/html')) {
             const clone = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put('./index.html', clone));
+            event.waitUntil(
+              caches
+                .open(CACHE_NAME)
+                .then((cache) => cache.put('./index.html', clone))
+                .catch(() => {})
+            );
           }
           return res;
         })
@@ -78,14 +101,19 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // ハッシュ付き静的アセットは Cache-First
+  // ハッシュ付き静的アセットは Cache-First（200 basic レスポンスのみキャッシュ）
   event.respondWith(
     caches.match(req).then((cached) => {
       if (cached) return cached;
       return fetch(req).then((res) => {
-        if (res.ok && res.type === 'basic') {
+        if (res.status === 200 && res.type === 'basic') {
           const clone = res.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(req, clone));
+          event.waitUntil(
+            caches
+              .open(CACHE_NAME)
+              .then((cache) => cache.put(req, clone))
+              .catch(() => {})
+          );
         }
         return res;
       });

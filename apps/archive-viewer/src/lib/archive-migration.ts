@@ -126,7 +126,7 @@ export const formatBrowserMigrationError = (error: unknown): BrowserMigrationErr
     return {
       kind: 'integrity',
       title: '整合性に問題があるためブラウザでは変換できません',
-      message: `元アーカイブの全件検証結果が「${statusLabel}」${detailText}でした。安全のためブラウザでは整合性OKのアーカイブのみ変換できます。内容を確認のうえ強制移行する場合は CLI を使用してください。`,
+      message: `元アーカイブの全件検証結果が「${statusLabel}」${detailText}でした。安全のためブラウザでは「${MESSAGES.verification.valid}」のアーカイブのみ変換できます。内容を確認のうえ強制移行する場合は CLI を使用してください。`,
       cliHint: 'herita migrate <元のアーカイブ> --out ./migrated.herita.zip --allow-tampered',
     };
   }

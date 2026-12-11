@@ -22,13 +22,17 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArchiveLauncher } from '@/components/archive-launcher.tsx';
 import { ArchiveOverview } from '@/components/archive-overview.tsx';
 import { AttachmentPreviewDialog } from '@/components/attachment-preview-dialog.tsx';
 import { HeritaLogo } from '@/components/herita-logo.tsx';
 import { RecordDetail } from '@/components/record-detail.tsx';
-import { RecordTable } from '@/components/record-table.tsx';
+import {
+  createDefaultRecordTableState,
+  RecordTable,
+  type RecordTableState,
+} from '@/components/record-table.tsx';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert.tsx';
 import { Badge } from '@/components/ui/badge.tsx';
 import { Button } from '@/components/ui/button.tsx';
@@ -76,8 +80,14 @@ export const App = () => {
     total: number;
     currentPath: string;
   } | null>(null);
-  const [view, setView] = useState<ActiveView>({ kind: 'overview' });
-  const [history, setHistory] = useState<ActiveView[]>([]);
+  const [navState, setNavState] = useState<{ view: ActiveView; history: ActiveView[] }>({
+    view: { kind: 'overview' },
+    history: [],
+  });
+  const { view, history } = navState;
+  const [tableStatesByCollection, setTableStatesByCollection] = useState<
+    Map<string, RecordTableState>
+  >(() => new Map());
   const [isLoading, setIsLoading] = useState(false);
   const [isDownloadingSample, setIsDownloadingSample] = useState(false);
   const [isMigrating, setIsMigrating] = useState(false);
@@ -113,17 +123,18 @@ export const App = () => {
       setIsMigrating(false);
       setMigrationSuccess(null);
       setMigrationError(null);
-      setHistory([]);
+      setTableStatesByCollection(new Map());
       setLauncherError(null);
       const rootCollection = opened.getRootCollection();
-      if (rootCollection) {
-        setView({
-          kind: 'list',
-          archiveCollectionId: rootCollection.manifest.archiveCollectionId,
-        });
-      } else {
-        setView({ kind: 'overview' });
-      }
+      setNavState({
+        view: rootCollection
+          ? {
+              kind: 'list',
+              archiveCollectionId: rootCollection.manifest.archiveCollectionId,
+            }
+          : { kind: 'overview' },
+        history: [],
+      });
     },
     [abortFullVerification]
   );
@@ -290,7 +301,8 @@ export const App = () => {
     setMigrationError(null);
     isMigratingRef.current = false;
     setIsMigrating(false);
-    setHistory([]);
+    setNavState({ view: { kind: 'overview' }, history: [] });
+    setTableStatesByCollection(new Map());
     setLauncherError(null);
     setPreviewTarget(null);
   };
@@ -323,27 +335,104 @@ export const App = () => {
     }
   };
 
-  const pushView = (next: ActiveView) => {
-    setHistory((prev) => [...prev.slice(-20), view]);
-    setView(next);
-  };
+  const replaceView = useCallback((next: ActiveView, clearHistory = false) => {
+    setNavState((prev) => ({
+      view: next,
+      history: clearHistory ? [] : prev.history,
+    }));
+  }, []);
 
-  const handleGoBack = () => {
-    if (history.length > 0) {
-      const prev = history[history.length - 1]!;
-      setHistory((h) => h.slice(0, -1));
-      setView(prev);
-      return;
-    }
-    if (view.kind === 'detail') {
-      setView({ kind: 'list', archiveCollectionId: view.archiveCollectionId });
-    }
-  };
+  const pushView = useCallback((next: ActiveView) => {
+    setNavState((prev) => ({
+      view: next,
+      history: [...prev.history.slice(-20), prev.view],
+    }));
+  }, []);
 
-  const activeCollection =
-    archive && (view.kind === 'list' || view.kind === 'detail')
-      ? archive.getCollection(view.archiveCollectionId)
-      : undefined;
+  const handleGoBack = useCallback(() => {
+    setNavState((prev) => {
+      if (prev.history.length > 0) {
+        const previousView = prev.history[prev.history.length - 1]!;
+        return {
+          view: previousView,
+          history: prev.history.slice(0, -1),
+        };
+      }
+      if (prev.view.kind === 'detail') {
+        return {
+          view: { kind: 'list', archiveCollectionId: prev.view.archiveCollectionId },
+          history: prev.history,
+        };
+      }
+      return prev;
+    });
+  }, []);
+
+  const handleNavigateRecord = useCallback(
+    (archiveCollectionId: string, recordId: string) => {
+      pushView({ kind: 'detail', archiveCollectionId, recordId });
+    },
+    [pushView]
+  );
+
+  const handlePreviewAttachment = useCallback(
+    (archiveCollectionId: string, attachment: StoredAttachment) => {
+      setPreviewTarget({ archiveCollectionId, attachment });
+    },
+    []
+  );
+
+  const handleClosePreview = useCallback(() => {
+    setPreviewTarget(null);
+  }, []);
+
+  const activeCollection = useMemo(
+    () =>
+      archive && (view.kind === 'list' || view.kind === 'detail')
+        ? archive.getCollection(view.archiveCollectionId)
+        : undefined,
+    [archive, view]
+  );
+
+  const activeRecord = useMemo(
+    () =>
+      view.kind === 'detail' && activeCollection
+        ? activeCollection.reader.getRecordById(view.recordId)
+        : null,
+    [view, activeCollection]
+  );
+
+  const activeTableState = useMemo(() => {
+    if (!activeCollection) return null;
+    const colId = activeCollection.manifest.archiveCollectionId;
+    return tableStatesByCollection.get(colId) ?? createDefaultRecordTableState(activeCollection);
+  }, [activeCollection, tableStatesByCollection]);
+
+  const handleActiveTableStateChange = useCallback(
+    (updater: (prev: RecordTableState) => RecordTableState) => {
+      if (!activeCollection) return;
+      const colId = activeCollection.manifest.archiveCollectionId;
+      setTableStatesByCollection((prev) => {
+        const current = prev.get(colId) ?? createDefaultRecordTableState(activeCollection);
+        const nextMap = new Map(prev);
+        nextMap.set(colId, updater(current));
+        return nextMap;
+      });
+    },
+    [activeCollection]
+  );
+
+  const handleSelectRecordFromList = useCallback(
+    (recordId: string) => {
+      if (!activeCollection) return;
+      pushView({
+        kind: 'detail',
+        archiveCollectionId: activeCollection.manifest.archiveCollectionId,
+        recordId,
+      });
+    },
+    [activeCollection, pushView]
+  );
 
   useEffect(() => {
     if (!archive) {
@@ -393,10 +482,6 @@ export const App = () => {
   }
 
   const verificationReport = fullVerification ?? archive.startupVerification;
-  const activeRecord =
-    view.kind === 'detail' && activeCollection
-      ? activeCollection.reader.getRecordById(view.recordId)
-      : null;
 
   return (
     <div className="flex min-h-screen flex-col bg-background text-foreground">
@@ -428,7 +513,7 @@ export const App = () => {
 
             <button
               type="button"
-              onClick={() => setView({ kind: 'overview' })}
+              onClick={() => replaceView({ kind: 'overview' })}
               className="rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring cursor-pointer"
             >
               <Badge
@@ -448,7 +533,7 @@ export const App = () => {
             <Button
               variant={view.kind === 'overview' ? 'secondary' : 'outline'}
               size="sm"
-              onClick={() => setView({ kind: 'overview' })}
+              onClick={() => replaceView({ kind: 'overview' })}
             >
               <Info data-icon="inline-start" />
               概要・検証
@@ -479,13 +564,15 @@ export const App = () => {
                     <button
                       key={col.manifest.archiveCollectionId}
                       type="button"
-                      onClick={() => {
-                        setHistory([]);
-                        setView({
-                          kind: 'list',
-                          archiveCollectionId: col.manifest.archiveCollectionId,
-                        });
-                      }}
+                      onClick={() =>
+                        replaceView(
+                          {
+                            kind: 'list',
+                            archiveCollectionId: col.manifest.archiveCollectionId,
+                          },
+                          true
+                        )
+                      }
                       className={cn(
                         'flex w-full items-center justify-between gap-2 rounded-sm px-2.5 py-2 text-left text-body-sm transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring cursor-pointer',
                         isActive
@@ -581,7 +668,11 @@ export const App = () => {
                         </>
                       )}
                     </Button>
-                    <Button variant="ghost" size="sm" onClick={() => setView({ kind: 'overview' })}>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => replaceView({ kind: 'overview' })}
+                    >
                       概要・検証で詳細を見る
                     </Button>
                   </div>
@@ -616,8 +707,7 @@ export const App = () => {
               onRunFullVerify={handleRunFullVerify}
               onCancelFullVerify={abortFullVerification}
               onSelectCollection={(archiveCollectionId) => {
-                setHistory([]);
-                setView({ kind: 'list', archiveCollectionId });
+                replaceView({ kind: 'list', archiveCollectionId }, true);
               }}
               isMigrating={isMigrating}
               migrationSuccess={migrationSuccess}
@@ -647,19 +737,17 @@ export const App = () => {
                 }
               />
 
-              <RecordTable
-                key={`${archive.manifest.archiveId}:${activeCollection.manifest.archiveCollectionId}`}
-                collection={activeCollection}
-                timezone={archive.manifest.timezone}
-                locale={archive.manifest.locale}
-                onSelectRecord={(recordId) =>
-                  pushView({
-                    kind: 'detail',
-                    archiveCollectionId: activeCollection.manifest.archiveCollectionId,
-                    recordId,
-                  })
-                }
-              />
+              {activeTableState ? (
+                <RecordTable
+                  key={`${archive.manifest.archiveId}:${activeCollection.manifest.archiveCollectionId}`}
+                  collection={activeCollection}
+                  timezone={archive.manifest.timezone}
+                  locale={archive.manifest.locale}
+                  state={activeTableState}
+                  onStateChange={handleActiveTableStateChange}
+                  onSelectRecord={handleSelectRecordFromList}
+                />
+              ) : null}
             </div>
           ) : view.kind === 'detail' && activeCollection && activeRecord ? (
             <RecordDetail
@@ -668,12 +756,8 @@ export const App = () => {
               record={activeRecord}
               canGoBack={history.length > 0}
               onGoBack={handleGoBack}
-              onNavigateRecord={(archiveCollectionId, recordId) =>
-                pushView({ kind: 'detail', archiveCollectionId, recordId })
-              }
-              onPreviewAttachment={(archiveCollectionId, attachment) =>
-                setPreviewTarget({ archiveCollectionId, attachment })
-              }
+              onNavigateRecord={handleNavigateRecord}
+              onPreviewAttachment={handlePreviewAttachment}
             />
           ) : (
             <Alert variant="warning">
@@ -690,7 +774,7 @@ export const App = () => {
         archive={archive}
         archiveCollectionId={previewTarget?.archiveCollectionId ?? ''}
         attachment={previewTarget?.attachment ?? null}
-        onClose={() => setPreviewTarget(null)}
+        onClose={handleClosePreview}
       />
     </div>
   );

@@ -15,7 +15,11 @@ import {
   formatBrowserMigrationError,
   migrateOpenedArchiveInBrowser,
 } from './archive-migration.ts';
-import { classifyAttachmentPreview, verifyAttachmentMagicBytes } from './attachment-safety.ts';
+import {
+  classifyAttachmentPreview,
+  readAttachmentCached,
+  verifyAttachmentMagicBytes,
+} from './attachment-safety.ts';
 import {
   buildDetailLayoutSections,
   formatDateTime,
@@ -524,5 +528,42 @@ describe('archive-viewer safety and layout helpers', () => {
     } finally {
       v200Opened.close();
     }
+  });
+
+  it('renders pathological markdown bracket sequences in linear time and caches attachment reads safely', async () => {
+    for (const input of [
+      '['.repeat(200_000),
+      `${'['.repeat(100_000)}]x](`,
+      `${'[x] '.repeat(50_000)}[a](https://example.com)`,
+    ]) {
+      const start = performance.now();
+      const rendered = renderMarkdownToSafeHtml(input);
+      const elapsedMs = performance.now() - start;
+      expect(rendered.length).toBeGreaterThan(0);
+      expect(elapsedMs).toBeLessThan(1_000);
+    }
+    expect(renderMarkdownToSafeHtml('[x] [a](https://example.com)')).toContain(
+      '<a href="https://example.com">a</a>'
+    );
+
+    // readAttachmentCached のキャッシュヒットと失敗時キャッシュ削除を検証
+    let calls = 0;
+    let shouldFail = true;
+    const fakeArchive = {
+      readAttachment: async () => {
+        calls += 1;
+        if (shouldFail) throw new Error('transient');
+        return { bytes: new Uint8Array([1, 2, 3]), verified: true, mismatch: null };
+      },
+    } as unknown as Parameters<typeof readAttachmentCached>[0];
+    const fakeAtt = { attachmentId: 'att1' } as unknown as Parameters<
+      typeof readAttachmentCached
+    >[2];
+    await expect(readAttachmentCached(fakeArchive, 'c001', fakeAtt)).rejects.toThrow('transient');
+    shouldFail = false;
+    const first = await readAttachmentCached(fakeArchive, 'c001', fakeAtt);
+    const second = await readAttachmentCached(fakeArchive, 'c001', fakeAtt);
+    expect(first).toBe(second);
+    expect(calls).toBe(2);
   });
 });

@@ -25,7 +25,7 @@ export const MESSAGES = {
   legalNotice:
     '注意：本ツールおよびアーカイブ形式は、電子帳簿保存法などの法定保存要件（タイムスタンプ・真正性証明等）を単独で満たすものではありません。',
   verification: {
-    valid: '整合性OK',
+    valid: '記録済みハッシュと一致',
     tampered: '改変・破損を検出',
     incomplete: '一部未登録ファイルあり',
     runFullCheck: '全件整合性チェックを実行',

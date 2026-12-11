@@ -25,8 +25,12 @@ const alertVariants = cva(
 
 export type AlertProps = React.HTMLAttributes<HTMLDivElement> & VariantProps<typeof alertVariants>;
 
-export const Alert = ({ className, variant, ...props }: AlertProps) => (
-  <div role="alert" className={cn(alertVariants({ variant, className }))} {...props} />
+export const Alert = ({ className, variant, role, ...props }: AlertProps) => (
+  <div
+    role={role ?? (variant === 'destructive' ? 'alert' : 'note')}
+    className={cn(alertVariants({ variant, className }))}
+    {...props}
+  />
 );
 
 export const AlertTitle = ({ className, ...props }: React.HTMLAttributes<HTMLHeadingElement>) => (

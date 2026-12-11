@@ -129,21 +129,35 @@ export const ArchiveOverview = ({
           <AlertDescription>
             {report.scope === 'startup' && report.status === 'valid' ? (
               <span>
-                メタデータおよび SQLite DB の SHA-256
-                を検証済みです。添付ファイルは閲覧・保存時に個別検証されるほか、「全件整合性チェック」で一括検証できます。
+                メタデータおよび SQLite DB がアーカイブ内の checksums.json に記録された SHA-256
+                ハッシュと一致しました。添付ファイルは閲覧・保存時に個別検証されるほか、「全件整合性チェック」で一括検証できます（※アーカイブ作成者・真正性の証明には別途外部署名検証が必要です）。
               </span>
             ) : null}
             {report.scope === 'full' && report.status === 'valid' ? (
-              <span>記録された全ファイルの SHA-256 ハッシュとサイズが一致しました。</span>
+              <span>
+                アーカイブ内の checksums.json に記録された全ファイルの SHA-256
+                ハッシュとサイズが一致しました（※真正性の証明には別途外部署名検証が必要です）。
+              </span>
             ) : null}
             {report.mismatches.length > 0 ? (
               <ul className="mt-2 list-disc pl-5">
                 {report.mismatches.map((m) => (
                   <li key={m.path}>
                     <code className="font-mono text-code">{m.path}</code> — {m.reason}
+                    {m.errorMessage ? ` (${m.errorMessage})` : ''}
                   </li>
                 ))}
               </ul>
+            ) : null}
+            {archive.warnings.length > 0 ? (
+              <div className="mt-2">
+                読み込み時の警告（{archive.warnings.length}件）：
+                <ul className="mt-1 list-disc pl-5">
+                  {archive.warnings.map((w) => (
+                    <li key={w}>{w}</li>
+                  ))}
+                </ul>
+              </div>
             ) : null}
             {report.unlistedPaths.length > 0 ? (
               <div className="mt-2">

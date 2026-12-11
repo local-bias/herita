@@ -5,6 +5,14 @@ import { Badge } from '@/components/ui/badge.tsx';
 import { Button } from '@/components/ui/button.tsx';
 import { classifyAttachmentPreview, formatBytes } from '@/lib/attachment-safety.ts';
 
+const extractDisplayHost = (url: string): string | null => {
+  try {
+    return new URL(url).hostname || null;
+  } catch {
+    return null;
+  }
+};
+
 export const AttachmentList = ({
   attachments,
   onPreview,
@@ -26,6 +34,7 @@ export const AttachmentList = ({
           isExternal && typeof att.externalUrl === 'string' && isSafeExternalUrl(att.externalUrl);
         const hasUnsafeExternalUrl =
           isExternal && typeof att.externalUrl === 'string' && !hasSafeExternalUrl;
+        const externalHost = hasSafeExternalUrl ? extractDisplayHost(att.externalUrl!) : null;
 
         return (
           <li
@@ -58,7 +67,9 @@ export const AttachmentList = ({
                       rel="noopener noreferrer"
                       className="hr-link inline-flex items-center gap-1 text-caption font-semibold"
                     >
-                      <span>外部リンクを開く</span>
+                      <span>
+                        {externalHost ? `外部リンクを開く (${externalHost})` : '外部リンクを開く'}
+                      </span>
                       <ExternalLink className="size-3" />
                     </a>
                   ) : hasUnsafeExternalUrl ? (
