@@ -401,6 +401,8 @@ describe('relation-engine generic filter evaluator & sorter', () => {
             { recordId: 'o2', fields: { ref_code: '1.0' } },
             { recordId: 'o3', fields: { ref_code: '9007199254740993' } },
             { recordId: 'o4', fields: { ref_code: '9007199254740995' } },
+            { recordId: 'o5', fields: { ref_code: '1e309' } },
+            { recordId: 'o6', fields: { ref_code: '2e309' } },
           ],
         },
         {
@@ -425,6 +427,8 @@ describe('relation-engine generic filter evaluator & sorter', () => {
             { recordId: 'm2', fields: { num_key: '1.0' } },
             { recordId: 'm3', fields: { num_key: '9007199254740992' } },
             { recordId: 'm4', fields: { num_key: '9007199254740995.00' } },
+            { recordId: 'm5', fields: { num_key: '1e309' } },
+            { recordId: 'm6', fields: { num_key: '10e308' } },
           ],
         },
       ],
@@ -460,6 +464,23 @@ describe('relation-engine generic filter evaluator & sorter', () => {
       expect(resBigHit.status).toBe('resolved');
       expect(resBigHit.targetRecord?.recordId).toBe('m4');
 
+      // SQLite REAL で表現できない 1e309 と 10e308 の両方が候補として収集され ambiguous となること
+      const resOverflow = resolveLookupRelation(
+        opened,
+        lookupRelation,
+        orders.getRecordById('o5')!
+      );
+      expect(resOverflow.status).toBe('ambiguous');
+      expect(resOverflow.ambiguousRecordIds.sort()).toEqual(['m5', 'm6']);
+
+      // 2e309 は 1e309 / 10e308 に誤一致せず not_found となること
+      const resOverflowMiss = resolveLookupRelation(
+        opened,
+        lookupRelation,
+        orders.getRecordById('o6')!
+      );
+      expect(resOverflowMiss.status).toBe('not_found');
+
       // relatedRecords 結合でも同様に全候補収集と高精度一致が行われること
       const relOne = resolveRelatedRecordsRelation(
         opened,
@@ -467,6 +488,13 @@ describe('relation-engine generic filter evaluator & sorter', () => {
         orders.getRecordById('o1')!
       );
       expect(relOne.records.map((r) => r.recordId).sort()).toEqual(['m1', 'm2']);
+
+      const relOverflow = resolveRelatedRecordsRelation(
+        opened,
+        relatedRelation,
+        orders.getRecordById('o5')!
+      );
+      expect(relOverflow.records.map((r) => r.recordId).sort()).toEqual(['m5', 'm6']);
 
       const relBigMiss = resolveRelatedRecordsRelation(
         opened,
@@ -477,5 +505,63 @@ describe('relation-engine generic filter evaluator & sorter', () => {
     } finally {
       await opened.closeAsync();
     }
+
+    // 数値と文字列が混在する autonumber の昇順ソートが入力順に依存しない推移的な順序になること
+    const autoFields: NormalizedField[] = [{ code: 'seq', label: '採番', type: 'autonumber' }];
+    const rHuge = makeRec('huge', { seq: '1e309' });
+    const rText = makeRec('text', { seq: '2x' });
+    const rNine = makeRec('nine', { seq: '9' });
+    const perms = [
+      [rHuge, rText, rNine],
+      [rHuge, rNine, rText],
+      [rText, rHuge, rNine],
+      [rText, rNine, rHuge],
+      [rNine, rHuge, rText],
+      [rNine, rText, rHuge],
+    ];
+    for (const perm of perms) {
+      const sortedMixed = sortRecordsByClauses(
+        perm,
+        [{ fieldCode: 'seq', direction: 'asc' }],
+        autoFields
+      );
+      expect(sortedMixed.map((r) => r.fields.seq)).toEqual(['9', '1e309', '2x']);
+    }
+
+    // 厳密精度の小数文字列リテラルでのフィルター一致確認
+    const preciseFields: NormalizedField[] = [{ code: 'amount', label: '金額', type: 'number' }];
+    expect(
+      evaluateRelationFilter(
+        makeRec('p1', { amount: '0.10000000000000001' }),
+        { op: 'eq', fieldCode: 'amount', value: '0.10000000000000001' },
+        preciseFields
+      )
+    ).toBe(true);
+    expect(
+      evaluateRelationFilter(
+        makeRec('p2', { amount: '0.1' }),
+        { op: 'eq', fieldCode: 'amount', value: '0.10000000000000001' },
+        preciseFields
+      )
+    ).toBe(false);
+
+    // kintone の NUMBER ルックアップ（type: 'reference', sourceType: 'NUMBER'）でも文字列保持された 53bit 超数値が数値比較されること
+    const numericRefFields: NormalizedField[] = [
+      { code: 'customer_no', label: '顧客番号', type: 'reference', sourceType: 'NUMBER' },
+    ];
+    expect(
+      evaluateRelationFilter(
+        makeRec('nr1', { customer_no: '10000000000000000' }),
+        { op: 'gt', fieldCode: 'customer_no', value: '9007199254740993' },
+        numericRefFields
+      )
+    ).toBe(true);
+    expect(
+      evaluateRelationFilter(
+        makeRec('nr2', { customer_no: '9007199254740993' }),
+        { op: 'eq', fieldCode: 'customer_no', value: '9007199254740993.0' },
+        numericRefFields
+      )
+    ).toBe(true);
   });
 });

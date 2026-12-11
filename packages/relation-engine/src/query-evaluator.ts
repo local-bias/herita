@@ -35,6 +35,19 @@ const NUMERIC_COMPARE_TYPES = new Set<CanonicalFieldType>([
   'autonumber',
 ]);
 
+/** `reference` 型でも元システムの型が数値系（kintone の NUMBER ルックアップ等）なら数値比較を適用する */
+const NUMERIC_REFERENCE_SOURCE_TYPES = new Set<string>(['NUMBER', 'CALC']);
+
+const isNumericComparableField = (
+  fieldType: CanonicalFieldType | null,
+  sourceType?: string | null
+): boolean =>
+  fieldType !== null &&
+  (NUMERIC_COMPARE_TYPES.has(fieldType) ||
+    (fieldType === 'reference' &&
+      typeof sourceType === 'string' &&
+      NUMERIC_REFERENCE_SOURCE_TYPES.has(sourceType)));
+
 const ALL_DIGITS_RE = /^\d+$/;
 
 /**
@@ -57,13 +70,6 @@ const compareRecordIds = (left: string, right: string): number => {
 
 const isRecordObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
-
-const parseFiniteNumber = (raw: string | number): number | null => {
-  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
-  if (raw.trim() === '') return null;
-  const parsed = Number(raw);
-  return Number.isFinite(parsed) ? parsed : null;
-};
 
 const extractEntityStrings = (entity: Partial<CanonicalEntity>, out: string[]): void => {
   const candidates = [entity.id, entity.code, entity.email, entity.name];
@@ -128,25 +134,31 @@ const flattenCanonicalValue = (value: CanonicalFieldValue | undefined): string[]
   return [];
 };
 
-const findFieldType = (
+const findFieldInfo = (
   fieldCode: string,
   schemaFields?: readonly NormalizedField[],
   subtableCode?: string
-): CanonicalFieldType | null => {
-  if (!schemaFields) return null;
+): { fieldType: CanonicalFieldType | null; sourceType: string | null } => {
+  if (!schemaFields) return { fieldType: null, sourceType: null };
   if (subtableCode !== undefined) {
     const parent = schemaFields.find((f) => f.code === subtableCode);
     const sub = parent?.subtableFields?.find((sf) => sf.code === fieldCode);
-    return sub ? resolveFieldType(sub.type) : null;
+    return sub
+      ? { fieldType: resolveFieldType(sub.type), sourceType: sub.sourceType ?? null }
+      : { fieldType: null, sourceType: null };
   }
   for (const field of schemaFields) {
-    if (field.code === fieldCode) return resolveFieldType(field.type);
+    if (field.code === fieldCode) {
+      return { fieldType: resolveFieldType(field.type), sourceType: field.sourceType ?? null };
+    }
   }
   for (const field of schemaFields) {
     const sub = field.subtableFields?.find((sf) => sf.code === fieldCode);
-    if (sub) return resolveFieldType(sub.type);
+    if (sub) {
+      return { fieldType: resolveFieldType(sub.type), sourceType: sub.sourceType ?? null };
+    }
   }
-  return null;
+  return { fieldType: null, sourceType: null };
 };
 
 /**
@@ -158,17 +170,25 @@ export const extractFieldComparableValues = (
   fieldCode: string,
   schemaFields?: readonly NormalizedField[],
   subtableCode?: string
-): { values: string[]; fieldType: CanonicalFieldType | null } => {
-  const schemaType = findFieldType(fieldCode, schemaFields, subtableCode);
+): { values: string[]; fieldType: CanonicalFieldType | null; sourceType?: string | null } => {
+  const { fieldType: schemaType, sourceType } = findFieldInfo(
+    fieldCode,
+    schemaFields,
+    subtableCode
+  );
 
   if (subtableCode === undefined) {
     if (fieldCode in stored.fields) {
-      return { values: flattenCanonicalValue(stored.fields[fieldCode]), fieldType: schemaType };
+      return {
+        values: flattenCanonicalValue(stored.fields[fieldCode]),
+        fieldType: schemaType,
+        sourceType,
+      };
     }
 
     // record_id 型フィールドの値は仕様上 records.record_id と一致するため、値が省略されていても主キーで補う
     if (schemaType === 'record_id') {
-      return { values: [stored.recordId], fieldType: 'record_id' };
+      return { values: [stored.recordId], fieldType: 'record_id', sourceType };
     }
   }
 
@@ -195,14 +215,15 @@ export const extractFieldComparableValues = (
     }
   }
 
-  return { values: subValues, fieldType: schemaType };
+  return { values: subValues, fieldType: schemaType, sourceType };
 };
 
 const compareScalar = (
   leftRaw: string,
   right: RelationFilterScalar,
   fieldType: CanonicalFieldType | null,
-  operator: 'eq' | 'neq' | 'lt' | 'lte' | 'gt' | 'gte' = 'eq'
+  operator: 'eq' | 'neq' | 'lt' | 'lte' | 'gt' | 'gte' = 'eq',
+  sourceType?: string | null
 ): number => {
   if (typeof right === 'boolean' || fieldType === 'boolean') {
     const l = leftRaw.toLowerCase();
@@ -225,18 +246,12 @@ const compareScalar = (
     }
   }
 
-  const tryNumeric =
-    typeof right === 'number' || (fieldType !== null && NUMERIC_COMPARE_TYPES.has(fieldType));
+  const tryNumeric = typeof right === 'number' || isNumericComparableField(fieldType, sourceType);
   if (tryNumeric) {
     const ld = parseDecimalKey(leftRaw);
     const rd = parseDecimalKey(right as string | number);
     if (ld !== null && rd !== null) {
       return compareParsedDecimalKeys(ld, rd);
-    }
-    const ln = parseFiniteNumber(leftRaw);
-    const rn = parseFiniteNumber(right as string | number);
-    if (ln !== null && rn !== null) {
-      return ln === rn ? 0 : ln < rn ? -1 : 1;
     }
   }
 
@@ -277,7 +292,7 @@ export const evaluateRelationFilter = (
       );
     case 'in':
     case 'not_in': {
-      const { values, fieldType } = extractFieldComparableValues(
+      const { values, fieldType, sourceType } = extractFieldComparableValues(
         stored,
         expr.fieldCode,
         schemaFields,
@@ -285,7 +300,7 @@ export const evaluateRelationFilter = (
       );
       const matched = expr.value.some((item) => {
         if (item === '' && values.length === 0) return true;
-        return values.some((v) => compareScalar(v, item, fieldType) === 0);
+        return values.some((v) => compareScalar(v, item, fieldType, 'eq', sourceType) === 0);
       });
       return expr.op === 'in' ? matched : !matched;
     }
@@ -308,7 +323,7 @@ export const evaluateRelationFilter = (
     case 'lte':
     case 'gt':
     case 'gte': {
-      const { values, fieldType } = extractFieldComparableValues(
+      const { values, fieldType, sourceType } = extractFieldComparableValues(
         stored,
         expr.fieldCode,
         schemaFields,
@@ -323,17 +338,25 @@ export const evaluateRelationFilter = (
       }
       switch (expr.op) {
         case 'eq':
-          return values.some((v) => compareScalar(v, expr.value, fieldType, 'eq') === 0);
+          return values.some(
+            (v) => compareScalar(v, expr.value, fieldType, 'eq', sourceType) === 0
+          );
         case 'neq':
-          return values.every((v) => compareScalar(v, expr.value, fieldType, 'neq') !== 0);
+          return values.every(
+            (v) => compareScalar(v, expr.value, fieldType, 'neq', sourceType) !== 0
+          );
         case 'lt':
-          return values.some((v) => compareScalar(v, expr.value, fieldType, 'lt') < 0);
+          return values.some((v) => compareScalar(v, expr.value, fieldType, 'lt', sourceType) < 0);
         case 'lte':
-          return values.some((v) => compareScalar(v, expr.value, fieldType, 'lte') <= 0);
+          return values.some(
+            (v) => compareScalar(v, expr.value, fieldType, 'lte', sourceType) <= 0
+          );
         case 'gt':
-          return values.some((v) => compareScalar(v, expr.value, fieldType, 'gt') > 0);
+          return values.some((v) => compareScalar(v, expr.value, fieldType, 'gt', sourceType) > 0);
         case 'gte':
-          return values.some((v) => compareScalar(v, expr.value, fieldType, 'gte') >= 0);
+          return values.some(
+            (v) => compareScalar(v, expr.value, fieldType, 'gte', sourceType) >= 0
+          );
       }
     }
   }
@@ -353,6 +376,7 @@ export const sortRecordsByClauses = (
       const aVal = aExtracted.values[0];
       const bVal = bExtracted.values[0];
       const fieldType = aExtracted.fieldType ?? bExtracted.fieldType;
+      const sourceType = aExtracted.sourceType ?? bExtracted.sourceType;
 
       if (aVal === undefined && bVal === undefined) continue;
       if (aVal === undefined) return 1;
@@ -369,19 +393,16 @@ export const sortRecordsByClauses = (
         } else {
           cmp = aVal === bVal ? 0 : aVal < bVal ? -1 : 1;
         }
-      } else if (fieldType !== null && NUMERIC_COMPARE_TYPES.has(fieldType)) {
+      } else if (isNumericComparableField(fieldType, sourceType)) {
         const ad = parseDecimalKey(aVal);
         const bd = parseDecimalKey(bVal);
         if (ad !== null && bd !== null) {
           cmp = compareParsedDecimalKeys(ad, bd);
+        } else if (ad !== null || bd !== null) {
+          // 数値として解釈できる値を先に、非数値文字列を後に並べる（混在時の推移律を保証）
+          cmp = ad !== null ? -1 : 1;
         } else {
-          const an = parseFiniteNumber(aVal);
-          const bn = parseFiniteNumber(bVal);
-          if (an !== null && bn !== null) {
-            cmp = an === bn ? 0 : an < bn ? -1 : 1;
-          } else {
-            cmp = aVal.localeCompare(bVal);
-          }
+          cmp = aVal === bVal ? 0 : aVal < bVal ? -1 : 1;
         }
       } else {
         cmp = aVal === bVal ? 0 : aVal < bVal ? -1 : 1;

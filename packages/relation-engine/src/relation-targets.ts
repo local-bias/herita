@@ -190,7 +190,7 @@ const findRecordIdsInScope = (
     })
   );
   const parsedNum = Number(value.trim());
-  if (Number.isFinite(parsedNum)) {
+  if (!Number.isNaN(parsedNum)) {
     for (const id of collection.reader.findRecordIdsByFieldValue(fieldCode, parsedNum, {
       ...scope,
       numeric: true,
