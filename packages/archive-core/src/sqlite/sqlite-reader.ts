@@ -1286,13 +1286,27 @@ export class CollectionSqliteReader {
           : '';
     const subtableBind = options?.subtableCode !== undefined ? [options.subtableCode] : [];
     let matched: string[];
-    if (options?.numeric && typeof value === 'number' && Number.isFinite(value)) {
-      const rows = this.#selectRows(
-        `SELECT DISTINCT record_id FROM field_values
-         WHERE field_code = ? AND num_value = CAST(? AS REAL) ${subtableClause}`,
-        [fieldCode, String(value), ...subtableBind]
-      );
-      matched = rows.map((r) => String(r.record_id));
+    if (options?.numeric) {
+      const parsedNum =
+        typeof value === 'number' ? value : value.trim() === '' ? Number.NaN : Number(value.trim());
+      if (Number.isFinite(parsedNum)) {
+        const rows = this.#selectRows(
+          `SELECT DISTINCT record_id FROM field_values
+           WHERE field_code = ? AND num_value = CAST(? AS REAL) ${subtableClause}`,
+          [fieldCode, String(parsedNum), ...subtableBind]
+        );
+        matched = rows.map((r) => String(r.record_id));
+      } else if (parsedNum === Number.POSITIVE_INFINITY || parsedNum === Number.NEGATIVE_INFINITY) {
+        // IEEE 754 倍精度を超過する数値（例: 1e309 / 10e308）は num_value が NULL または ±Inf として格納されるため双方を候補取得する
+        const rows = this.#selectRows(
+          `SELECT DISTINCT record_id FROM field_values
+           WHERE field_code = ? AND (num_value IS NULL OR num_value = 9e999 OR num_value = -9e999) ${subtableClause}`,
+          [fieldCode, ...subtableBind]
+        );
+        matched = rows.map((r) => String(r.record_id));
+      } else {
+        matched = [];
+      }
     } else {
       const rows = this.#selectRows(
         `SELECT DISTINCT record_id FROM field_values

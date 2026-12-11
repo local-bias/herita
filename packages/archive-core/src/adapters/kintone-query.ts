@@ -18,6 +18,33 @@ type Token =
   | { type: 'comma' }
   | { type: 'eof' };
 
+const DECIMAL_LITERAL_RE = /^([+-])?(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
+
+const normalizeDecimalLiteral = (raw: string): string | null => {
+  const match = DECIMAL_LITERAL_RE.exec(raw.trim());
+  if (!match) return null;
+  const sign = match[1];
+  const intPart = match[2] ?? '';
+  const fracPart = match[3] ?? match[4] ?? '';
+  const rawExp = match[5] !== undefined ? BigInt(match[5]) : 0n;
+  const allDigits = intPart + fracPart;
+  let firstNonZero = -1;
+  for (let i = 0; i < allDigits.length; i++) {
+    if (allDigits[i] !== '0') {
+      firstNonZero = i;
+      break;
+    }
+  }
+  if (firstNonZero === -1) return '0';
+  let lastNonZero = allDigits.length - 1;
+  while (lastNonZero > firstNonZero && allDigits[lastNonZero] === '0') {
+    lastNonZero--;
+  }
+  const sig = allDigits.slice(firstNonZero, lastNonZero + 1);
+  const exp = BigInt(intPart.length - 1 - firstNonZero) + rawExp;
+  return `${sign === '-' ? '-' : ''}${sig}e${exp.toString()}`;
+};
+
 const isIdentStart = (ch: string): boolean =>
   /[A-Za-z_$\u3001-\u9FFF\uF900-\uFAFF\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A\uFF66-\uFF9F]/.test(
     ch
@@ -237,11 +264,16 @@ class KintoneFilterParser {
     }
     if (tok.type === 'number') {
       this.#advance();
-      const num = Number(tok.value);
-      if (!Number.isFinite(num)) {
+      const normalized = normalizeDecimalLiteral(tok.value);
+      if (normalized === null) {
         throw new Error(`数値リテラルが不正です: ${tok.value}`);
       }
-      return num;
+      // IEEE 754 倍精度へ変換しても精度が失われない場合のみ number とし、丸め・超過が生じる場合は厳密な文字列表現を保持する
+      const num = Number(tok.value);
+      if (Number.isFinite(num) && normalizeDecimalLiteral(String(num)) === normalized) {
+        return num === 0 ? 0 : num;
+      }
+      return tok.value;
     }
     if (tok.type === 'ident') {
       if (this.#peek(1).type === 'lparen') {

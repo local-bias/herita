@@ -6,6 +6,7 @@ import {
   migrateArchive,
   openArchive,
   sha256Hex,
+  verifyArchiveSource,
   ZipArchiveSource,
 } from '@herita/archive-core';
 import {
@@ -752,5 +753,67 @@ describe('MVP acceptance scenarios (Plan Section 11)', () => {
     } finally {
       openedLiteral.close();
     }
+
+    // 旧 apps/ 形式で includedArtifacts.layout === true なのに layout.json が実体と checksums.json の双方から欠落している場合、
+    // startupVerification / verifyAllEntries / verifyArchiveSource / migrateArchive すべてで検知されること
+    const legacyProto = await buildLegacyPrototypeArchive();
+    const missingLegacyLayout = Object.fromEntries(legacyProto.entries.entries());
+    delete missingLegacyLayout['apps/a001/layout.json'];
+    const rebuiltMissingLegacy = await rebuildChecksums(missingLegacyLayout);
+    const missingLegacySource = new MemoryArchiveSource(
+      rebuiltMissingLegacy,
+      'legacy-missing-layout'
+    );
+    const cliReport = await verifyArchiveSource(missingLegacySource);
+    expect(cliReport.status).toBe('tampered');
+    expect(cliReport.mismatches).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ path: 'apps/a001/layout.json', reason: 'missing_file' }),
+      ])
+    );
+    const openedLegacyMissing = await openArchive(missingLegacySource);
+    try {
+      expect(openedLegacyMissing.startupVerification.status).toBe('tampered');
+      expect(openedLegacyMissing.startupVerification.mismatches).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ path: 'apps/a001/layout.json', reason: 'missing_file' }),
+        ])
+      );
+      const fullReport = await openedLegacyMissing.verifyAllEntries();
+      expect(fullReport.status).toBe('tampered');
+      expect(fullReport.mismatches).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ path: 'apps/a001/layout.json', reason: 'missing_file' }),
+        ])
+      );
+    } finally {
+      openedLegacyMissing.close();
+    }
+    await expect(migrateArchive(missingLegacySource)).rejects.toThrow(ArchiveIntegrityError);
+
+    // 旧 apps/ 形式でミリ秒未満を含む RFC 3339 の取得日時が移行時に切り捨てられず保持されること
+    const subMsEntries = Object.fromEntries(legacyProto.entries.entries());
+    const legacyManifestJson = JSON.parse(decodeUtf8(subMsEntries['manifest.json']!)) as {
+      startedAt: string;
+      finishedAt: string;
+      apps: Array<{ startedAt: string; finishedAt: string }>;
+    };
+    legacyManifestJson.startedAt = '2026-01-10T09:00:00.123456Z';
+    legacyManifestJson.finishedAt = '2026-01-10T09:05:00.654321Z';
+    legacyManifestJson.apps[0]!.startedAt = '2026-01-10T09:01:00.111222Z';
+    legacyManifestJson.apps[0]!.finishedAt = '2026-01-10T09:02:00.333444Z';
+    subMsEntries['manifest.json'] = encodeUtf8(JSON.stringify(legacyManifestJson));
+    const subMsSource = new MemoryArchiveSource(await rebuildChecksums(subMsEntries));
+    const subMsMigrated = await migrateArchive(subMsSource, {
+      migratedAt: '2026-12-11T16:00:00.000Z',
+    });
+    expect(subMsMigrated.bundle.manifest.startedAt).toBe('2026-01-10T09:00:00.123456Z');
+    expect(subMsMigrated.bundle.manifest.finishedAt).toBe('2026-01-10T09:05:00.654321Z');
+    expect(subMsMigrated.bundle.manifest.collections[0]!.startedAt).toBe(
+      '2026-01-10T09:01:00.111222Z'
+    );
+    expect(subMsMigrated.bundle.manifest.collections[0]!.finishedAt).toBe(
+      '2026-01-10T09:02:00.333444Z'
+    );
   });
 });

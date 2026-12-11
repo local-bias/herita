@@ -11,6 +11,7 @@ import { describe, expect, it } from 'vitest';
 import {
   type ArchiveCollectionBuildInput,
   buildArchiveBundle,
+  buildRecordsSqlite,
   convertKintoneCommentsToCanonical,
   convertKintoneFormFieldsToNormalized,
   convertKintoneRecordToCanonical,
@@ -24,6 +25,7 @@ import {
   mapKintoneFieldType,
   migrateArchive,
   openArchive,
+  parseKintoneFilterToRelationFilter,
   sha256Hex,
   verifyArchiveSource,
   ZipArchiveSource,
@@ -1576,6 +1578,116 @@ describe('v1.1.0 format extensions (ranges, edge meta, body attachments, externa
     } finally {
       await afterOpened.closeAsync();
     }
+
+    // attachmentId 省略参照と attachmentId 付き参照が同一 sourceFileId で混在しても先取り・欠損しないこと
+    const mixedEntries = Object.fromEntries(built.entries.entries());
+    const mixedSqlite = await buildRecordsSqlite({
+      archiveCollectionId: 'c001',
+      sourceCollectionId: 'col-1',
+      collectionName: 'Files',
+      createdAt: '2026-06-01T09:51:00.000Z',
+      schemaFields: [
+        { code: 'title', label: 'Title', type: 'text' },
+        { code: 'files', label: 'Files', type: 'file' },
+      ],
+      records: [
+        {
+          recordId: '1',
+          fields: {
+            title: 'mixed attachmentId presence',
+            files: [
+              // 先頭は attachmentId 省略（実体は att000002）、後続は attachmentId 明示（att000001）
+              {
+                sourceFileId: 'dup-file-id',
+                name: 'first-in-field.txt',
+                mimeType: 'text/plain',
+                sizeBytes: payloadSecond.byteLength,
+              },
+              {
+                attachmentId: 'att000001',
+                sourceFileId: 'dup-file-id',
+                name: 'second-in-field.txt',
+                mimeType: 'text/plain',
+                sizeBytes: payloadFirst.byteLength,
+              },
+            ] as CanonicalFileRef[],
+          },
+        },
+      ],
+      attachments: [
+        {
+          attachmentId: 'att000001',
+          recordId: '1',
+          ownerKind: 'field',
+          ownerId: null,
+          fieldCode: 'files',
+          subtableCode: null,
+          rowId: null,
+          sourceFileId: 'dup-file-id',
+          externalUrl: null,
+          originalName: 'second-in-field.txt',
+          mimeType: 'text/plain',
+          archivePath: 'collections/c001/attachments/att000001_second-in-field.txt',
+          sizeBytes: payloadFirst.byteLength,
+          sha256: shaFirst,
+          status: 'saved',
+          errorMessage: null,
+        },
+        {
+          attachmentId: 'att000002',
+          recordId: '1',
+          ownerKind: 'field',
+          ownerId: null,
+          fieldCode: 'files',
+          subtableCode: null,
+          rowId: null,
+          sourceFileId: 'dup-file-id',
+          externalUrl: null,
+          originalName: 'first-in-field.txt',
+          mimeType: 'text/plain',
+          archivePath: 'collections/c001/attachments/att000002_first-in-field.txt',
+          sizeBytes: payloadSecond.byteLength,
+          sha256: shaSecond,
+          status: 'saved',
+          errorMessage: null,
+        },
+      ],
+    });
+    mixedEntries['collections/c001/records.sqlite'] = mixedSqlite.bytes;
+    const mixedChecksums = JSON.parse(
+      new TextDecoder().decode(mixedEntries['checksums.json']!)
+    ) as {
+      formatVersion: string;
+      algorithm: 'sha256';
+      entries: Record<string, { sha256: string; bytes: number }>;
+    };
+    mixedChecksums.entries['collections/c001/records.sqlite'] = {
+      sha256: await sha256Hex(mixedSqlite.bytes),
+      bytes: mixedSqlite.bytes.byteLength,
+    };
+    mixedEntries['checksums.json'] = encodeJson(mixedChecksums);
+
+    const mixedSource = new MemoryArchiveSource(mixedEntries, 'mixed-att-id');
+    expect((await verifyArchiveSource(mixedSource)).status).toBe('valid');
+    const mixedMigrated = await migrateArchive(mixedSource, { migratedAt });
+    const mixedAfterSource = await ZipArchiveSource.fromBytes(
+      mixedMigrated.bundle.zipBytes,
+      'mixed-migrated.herita.zip'
+    );
+    expect((await verifyArchiveSource(mixedAfterSource)).status).toBe('valid');
+    const mixedAfter = await openArchive(mixedAfterSource);
+    try {
+      const col = mixedAfter.getCollection('c001')!;
+      expect(col.manifest.attachmentSavedCount).toBe(2);
+      expect(col.manifest.attachmentFailedCount).toBe(0);
+      const atts = col.reader.listAttachments();
+      const byName = new Map(atts.map((a) => [a.originalName, a]));
+      expect(byName.get('first-in-field.txt')?.sha256).toBe(shaSecond);
+      expect(byName.get('second-in-field.txt')?.sha256).toBe(shaFirst);
+      expect(byName.get('second-in-field.txt')?.attachmentId).toBe('att000001');
+    } finally {
+      await mixedAfter.closeAsync();
+    }
   });
 
   it('detects missing required archive files even when also omitted from checksums.json', async () => {
@@ -1680,6 +1792,54 @@ describe('v1.1.0 format extensions (ranges, edge meta, body attachments, externa
     } finally {
       await openedMissingLayout.closeAsync();
     }
+
+    // manifest.json が解析不能であっても、他ファイルで既に検出した不一致は破棄せず検証結果に残すこと
+    const brokenManifestEntries = Object.fromEntries(built.entries.entries());
+    const brokenManifestBytes = encodeUtf8('{broken-manifest-json');
+    brokenManifestEntries['manifest.json'] = brokenManifestBytes;
+    brokenManifestEntries['README.md'] = encodeUtf8('tampered-readme');
+    const brokenChecksums = JSON.parse(
+      new TextDecoder().decode(brokenManifestEntries['checksums.json']!)
+    ) as {
+      formatVersion: string;
+      algorithm: 'sha256';
+      entries: Record<string, { sha256: string; bytes: number }>;
+    };
+    brokenChecksums.entries['manifest.json'] = {
+      sha256: await sha256Hex(brokenManifestBytes),
+      bytes: brokenManifestBytes.byteLength,
+    };
+    brokenManifestEntries['checksums.json'] = encodeJson(brokenChecksums);
+    const brokenReport = await verifyArchiveSource(
+      new MemoryArchiveSource(brokenManifestEntries, 'broken-manifest-with-mismatch')
+    );
+    expect(brokenReport.status).toBe('tampered');
+    expect(brokenReport.mismatches).toEqual(
+      expect.arrayContaining([expect.objectContaining({ path: 'README.md' })])
+    );
+
+    // kintone 条件式解析で 53bit 超・丸め発生・オーバーフロー数値リテラルの精度を保持すること
+    expect(parseKintoneFilterToRelationFilter('amount = 0.10000000000000001').filter).toEqual({
+      op: 'eq',
+      fieldCode: 'amount',
+      value: '0.10000000000000001',
+    });
+    expect(parseKintoneFilterToRelationFilter('code = 9007199254740993').filter).toEqual({
+      op: 'eq',
+      fieldCode: 'code',
+      value: '9007199254740993',
+    });
+    const hugeDecimal = `1${'0'.repeat(309)}`;
+    expect(parseKintoneFilterToRelationFilter(`huge = ${hugeDecimal}`).filter).toEqual({
+      op: 'eq',
+      fieldCode: 'huge',
+      value: hugeDecimal,
+    });
+    expect(parseKintoneFilterToRelationFilter('amount >= 100').filter).toEqual({
+      op: 'gte',
+      fieldCode: 'amount',
+      value: 100,
+    });
 
     // 呼び出し時点で既に abort 済みの signal を渡した場合も即座に AbortError となること
     const preAborted = new AbortController();

@@ -13,6 +13,7 @@ import {
   type CollectionAccessScope,
   type ExcludedCollectionManifestEntry,
   getLegacyAppDir,
+  IsoDateTimeSchema,
   isLegacyAppsManifest,
   type LegacyAppSchemaFile,
   LegacyAppSchemaFileSchema,
@@ -69,8 +70,13 @@ const getLegacyAppFilePaths = (archiveAppId: string) => {
   } as const;
 };
 
-const ensureIsoDateTime = (raw: string, fallback = '1970-01-01T00:00:00.000Z'): string =>
-  normalizeDateTimeForIndex(raw) ?? fallback;
+const ensureIsoDateTime = (raw: string, fallback = '1970-01-01T00:00:00.000Z'): string => {
+  const normalized = normalizeDateTimeForIndex(raw);
+  if (normalized === null) return fallback;
+  const trimmed = raw.trim();
+  // 既に有効な RFC 3339 文字列であればミリ秒未満の精度や元オフセットをそのまま保持する
+  return IsoDateTimeSchema.safeParse(trimmed).success ? trimmed : normalized;
+};
 
 const extractSourcePropertyMap = (sourceSchema: unknown): Map<string, Record<string, unknown>> => {
   const map = new Map<string, Record<string, unknown>>();

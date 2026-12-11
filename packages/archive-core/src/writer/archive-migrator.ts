@@ -22,7 +22,10 @@ import {
   verifyArchiveSource,
 } from '../reader/archive-reader.ts';
 import type { ArchiveSource } from '../source/archive-source.ts';
-import type { DiscoveredAttachmentRef } from '../sqlite/attachment-refs.ts';
+import {
+  collectAttachmentRefsFromRecords,
+  type DiscoveredAttachmentRef,
+} from '../sqlite/attachment-refs.ts';
 import type { StoredAttachment } from '../sqlite/sqlite-reader.ts';
 import {
   type ArchiveCollectionArtifactInput,
@@ -362,6 +365,17 @@ export const migrateArchive = async (
         };
       });
 
+      // 明示的に attachmentId を持つ参照を事前予約し、ID 省略参照が後続の ID 付き添付を先取りしないようにする
+      const reservedAttachmentIds = new Set<string>();
+      for (const discoveredRef of collectAttachmentRefsFromRecords(
+        canonicalRecords,
+        col.schema.fields
+      )) {
+        if (discoveredRef.preassignedAttachmentId) {
+          reservedAttachmentIds.add(discoveredRef.preassignedAttachmentId);
+        }
+      }
+
       const downloadAttachment = async (ref: DiscoveredAttachmentRef): Promise<Uint8Array> => {
         let att: StoredAttachment | undefined;
         if (ref.preassignedAttachmentId) {
@@ -403,7 +417,10 @@ export const migrateArchive = async (
           const queue = attachmentQueues.get(key);
           while (queue && queue.length > 0) {
             const candidate = queue.shift()!;
-            if (!consumedAttachmentIds.has(candidate.attachmentId)) {
+            if (
+              !consumedAttachmentIds.has(candidate.attachmentId) &&
+              !reservedAttachmentIds.has(candidate.attachmentId)
+            ) {
               consumedAttachmentIds.add(candidate.attachmentId);
               att = candidate;
               break;
