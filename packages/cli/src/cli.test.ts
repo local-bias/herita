@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { encodeUtf8 } from '@herita/archive-core';
@@ -230,5 +230,92 @@ describe('@herita/cli', () => {
     const v200MigrateJson = JSON.parse(v200Migrate.getOut());
     expect(v200MigrateJson.sourceFormatVariant).toBe('legacy-v1-collections');
     expect(v200MigrateJson.outputVerification.status).toBe('valid');
+  });
+
+  it('refuses to overwrite input ZIP or files inside an extracted archive directory', async () => {
+    const dir = await makeTempDir();
+    const built = await buildSampleDemoArchive();
+    const zipPath = join(dir, 'input.herita.zip');
+    await writeFile(zipPath, built.zipBytes);
+    const zipLink = join(dir, 'input-link.herita.zip');
+    await symlink(zipPath, zipLink);
+
+    // export が入力 ZIP 自体への上書き（直接・シンボリックリンク経由）を終了コード 2 で拒否すること
+    const sameZipCap = createCaptureIo();
+    expect(
+      await runCli(['export', zipPath, '--format', 'json', '--out', zipPath], sameZipCap.io)
+    ).toBe(2);
+    const linkZipCap = createCaptureIo();
+    expect(
+      await runCli(['export', zipPath, '--format', 'json', '--out', zipLink], linkZipCap.io)
+    ).toBe(2);
+    expect(await readFile(zipPath)).toEqual(Buffer.from(built.zipBytes));
+
+    // 展開形式アーカイブ内の既存ファイル・新規ファイル・シンボリックリンク経由の書き込みも拒否すること
+    const extracted = join(dir, 'extracted');
+    for (const [relPath, bytes] of built.entries.entries()) {
+      const full = join(extracted, relPath);
+      await mkdir(dirname(full), { recursive: true });
+      await writeFile(full, bytes);
+    }
+    const dirLink = join(dir, 'extracted-link');
+    await symlink(extracted, dirLink);
+    const danglingSubLink = join(dir, 'dangling-sub-link');
+    await symlink(join(extracted, 'nonexistent-sub'), danglingSubLink);
+    const manifestHardLink = join(dir, 'manifest-hardlink.json');
+    await link(join(extracted, 'manifest.json'), manifestHardLink);
+
+    for (const badOut of [
+      extracted,
+      join(extracted, 'manifest.json'),
+      join(extracted, 'exported.json'),
+      join(extracted, 'collections/c001/new.csv'),
+      join(dirLink, 'exported.json'),
+      join(danglingSubLink, 'exported.json'),
+      manifestHardLink,
+    ]) {
+      const cap = createCaptureIo();
+      expect(await runCli(['export', extracted, '--format', 'json', '--out', badOut], cap.io)).toBe(
+        2
+      );
+    }
+
+    // migrate でも展開アーカイブ内部への出力を拒否すること
+    const badMigrateCap = createCaptureIo();
+    expect(
+      await runCli(
+        ['migrate', extracted, '--out', join(extracted, 'migrated.herita.zip')],
+        badMigrateCap.io
+      )
+    ).toBe(2);
+
+    // 入力展開アーカイブが無傷（valid）のままであること
+    const verifyCap = createCaptureIo();
+    expect(await runCli(['verify', extracted, '--json'], verifyCap.io)).toBe(0);
+    expect(JSON.parse(verifyCap.getOut()).status).toBe('valid');
+
+    // 必須ファイルを実体と checksums.json の両方から削除すると verify が終了コード 1 を返すこと
+    const checksumsPath = join(extracted, 'checksums.json');
+    const checksums = JSON.parse(await readFile(checksumsPath, 'utf8')) as {
+      formatVersion: string;
+      algorithm: 'sha256';
+      entries: Record<string, { sha256: string; bytes: number }>;
+    };
+    await rm(join(extracted, 'collections/c001/records.sqlite'));
+    delete checksums.entries['collections/c001/records.sqlite'];
+    await writeFile(checksumsPath, JSON.stringify(checksums, null, 2), 'utf8');
+
+    const missingReqCap = createCaptureIo();
+    expect(await runCli(['verify', extracted, '--json'], missingReqCap.io)).toBe(1);
+    const missingReport = JSON.parse(missingReqCap.getOut());
+    expect(missingReport.status).toBe('tampered');
+    expect(missingReport.mismatches).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          path: 'collections/c001/records.sqlite',
+          reason: 'missing_file',
+        }),
+      ])
+    );
   });
 });

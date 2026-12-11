@@ -1,5 +1,5 @@
-import { mkdir, realpath, writeFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { lstat, mkdir, readdir, readlink, realpath, stat, writeFile } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import {
   exportRecordsToCsv,
@@ -70,6 +70,137 @@ class CliUsageError extends Error {
 }
 
 const isStrictNonNegativeInt = (raw: string): boolean => /^\d+$/.test(raw);
+
+const MAX_SYMLINK_DEPTH = 40;
+
+/**
+ * 出力先が未作成ファイルやダングリングシンボリックリンクであっても、
+ * 実在する最も近い親ディレクトリ（およびリンク先）を辿って正規化パスを求める。
+ */
+const resolveCanonicalPathForCheck = async (targetPath: string): Promise<string> => {
+  let current = resolve(targetPath);
+  for (let depth = 0; depth < MAX_SYMLINK_DEPTH; depth++) {
+    try {
+      return await realpath(current);
+    } catch {
+      // 未作成またはダングリングリンクの場合、まず自身がシンボリックリンクか確認
+    }
+    const linkTarget = await lstat(current)
+      .then((info) => (info.isSymbolicLink() ? readlink(current) : null))
+      .catch(() => null);
+    if (linkTarget !== null) {
+      current = resolve(dirname(current), linkTarget);
+      continue;
+    }
+
+    const trailing: string[] = [];
+    let probe = current;
+    let followedIntermediateLink = false;
+    for (;;) {
+      const parent = dirname(probe);
+      if (parent === probe) {
+        return resolve(probe, ...trailing);
+      }
+      trailing.unshift(basename(probe));
+      probe = parent;
+      try {
+        const realAncestor = await realpath(probe);
+        return resolve(realAncestor, ...trailing);
+      } catch {
+        // 中間ディレクトリ自体がダングリングシンボリックリンクの場合はリンク先へ展開して再探索する
+        const intermediateLink = await lstat(probe)
+          .then((info) => (info.isSymbolicLink() ? readlink(probe) : null))
+          .catch(() => null);
+        if (intermediateLink !== null) {
+          current = resolve(dirname(probe), intermediateLink, ...trailing);
+          followedIntermediateLink = true;
+          break;
+        }
+      }
+    }
+    if (!followedIntermediateLink) {
+      return current;
+    }
+  }
+  return current;
+};
+
+/**
+ * 展開形式ディレクトリ配下に、指定された `(dev, ino)` と同一実体のファイル（ハードリンク）が存在するか調べる。
+ */
+const directoryContainsFileInode = async (
+  dirPath: string,
+  targetDev: number,
+  targetIno: number
+): Promise<boolean> => {
+  const stack: string[] = [dirPath];
+  while (stack.length > 0) {
+    const currentDir = stack.pop()!;
+    const entries = await readdir(currentDir, { withFileTypes: true }).catch(() => null);
+    if (!entries) continue;
+    for (const entry of entries) {
+      const fullPath = join(currentDir, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(fullPath);
+      } else if (entry.isFile()) {
+        const fileStat = await lstat(fullPath).catch(() => null);
+        if (fileStat && fileStat.dev === targetDev && fileStat.ino === targetIno) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+};
+
+const isSameOrInsidePath = (basePath: string, candidatePath: string): boolean => {
+  const rel = relative(basePath, candidatePath);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+};
+
+/**
+ * 出力先が入力アーカイブ自身、または展開形式アーカイブ内のパスと重なっていないことを検証する。
+ */
+const assertSafeOutputPath = async (inputArg: string, outArg: string): Promise<void> => {
+  const inputPath = resolve(inputArg);
+  const outPath = resolve(outArg);
+  if (isSameOrInsidePath(inputPath, outPath)) {
+    throw new CliUsageError(
+      '入力アーカイブと同じパス、または入力アーカイブ内部のパスは出力先に指定できません。別の出力先を指定してください。'
+    );
+  }
+  const [canonicalInput, canonicalOut] = await Promise.all([
+    resolveCanonicalPathForCheck(inputPath),
+    resolveCanonicalPathForCheck(outPath),
+  ]);
+  if (isSameOrInsidePath(canonicalInput, canonicalOut)) {
+    throw new CliUsageError(
+      '入力元と出力先が同一の実体、または入力アーカイブ内部（シンボリックリンク先を含む）を指しています。別の出力先を指定してください。'
+    );
+  }
+  const [inStat, outStat] = await Promise.all([
+    stat(inputPath).catch(() => null),
+    stat(outPath).catch(() => null),
+  ]);
+  if (inStat !== null && outStat !== null) {
+    if (inStat.dev === outStat.dev && inStat.ino === outStat.ino) {
+      throw new CliUsageError(
+        '入力元と出力先が同一のファイル実体を指しています。別の出力先を指定してください。'
+      );
+    }
+    if (
+      inStat.isDirectory() &&
+      outStat.isFile() &&
+      outStat.nlink > 1 &&
+      inStat.dev === outStat.dev &&
+      (await directoryContainsFileInode(canonicalInput, outStat.dev, outStat.ino))
+    ) {
+      throw new CliUsageError(
+        '出力先が入力アーカイブ内部のファイルへのハードリンクを指しています。別の出力先を指定してください。'
+      );
+    }
+  }
+};
 
 const formatAccessScope = (scope: CollectionAccessScope): string => {
   switch (scope) {
@@ -463,6 +594,10 @@ const handleExport = async (args: string[], io: CliIo): Promise<number> => {
     throw new CliUsageError('--json-mode は canonical または source_raw を指定してください。');
   }
 
+  if (parsed.values.out) {
+    await assertSafeOutputPath(targetPath, parsed.values.out);
+  }
+
   const archive = await openArchiveFromPath(targetPath);
   try {
     const collection = parsed.values.collection
@@ -533,20 +668,7 @@ const handleMigrate = async (args: string[], io: CliIo): Promise<number> => {
 
   const inputPath = resolve(inputArg);
   const outPath = resolve(outArg);
-  if (inputPath === outPath) {
-    throw new CliUsageError(
-      '入力元と出力先に同じパスは指定できません。別の出力先を指定してください。'
-    );
-  }
-  const [realInput, realOut] = await Promise.all([
-    realpath(inputPath).catch(() => null),
-    realpath(outPath).catch(() => null),
-  ]);
-  if (realInput !== null && realOut !== null && realInput === realOut) {
-    throw new CliUsageError(
-      '入力元と出力先が同一の実体（シンボリックリンク先を含む）を指しています。別の出力先を指定してください。'
-    );
-  }
+  await assertSafeOutputPath(inputPath, outPath);
 
   const source = await openArchiveSourceFromPath(inputPath);
   let migrated: Awaited<ReturnType<typeof migrateArchive>>;
