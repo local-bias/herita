@@ -11,8 +11,14 @@ const MCP_CLI_VERSION =
 const HELP_TEXT = `herita-mcp v${MCP_CLI_VERSION} — ローカル・読み取り専用・単一ユーザー MCP サーバー
 
 使い方:
-  herita-mcp <archive-path-1> [archive-path-2 ...]
-  HERITA_ARCHIVES="/path/to/a.zip:/path/to/b-dir" herita-mcp
+  herita-mcp [--allow-tampered] <archive-path-1> [archive-path-2 ...]
+  HERITA_ARCHIVES="/path/to/a.zip:/path/to/b-dir" herita-mcp [--allow-tampered]
+
+オプション:
+  --allow-tampered  起動時チェックサム不一致のあるアーカイブも警告付きでマウントを許可する
+                    （既定では改変・破損を検出したアーカイブの起動を拒否します）
+  -h, --help        ヘルプを表示
+  -v, --version     バージョンを表示
 
 説明:
   手元の Herita アーカイブ（ZIP または展開ディレクトリ）を stdio MCP 経由で
@@ -44,6 +50,7 @@ export const runMcpCli = async (argv: readonly string[]): Promise<number> => {
       options: {
         help: { type: 'boolean', short: 'h', default: false },
         version: { type: 'boolean', short: 'v', default: false },
+        'allow-tampered': { type: 'boolean', default: false },
       },
     });
   } catch (error) {
@@ -70,7 +77,9 @@ export const runMcpCli = async (argv: readonly string[]): Promise<number> => {
 
   let registry: ArchiveRegistry | null = null;
   try {
-    registry = await ArchiveRegistry.fromPaths(archivePaths);
+    registry = await ArchiveRegistry.fromPaths(archivePaths, {
+      allowTampered: parsed.values['allow-tampered'] === true,
+    });
     const server = createHeritaMcpServer(registry);
     const transport = new StdioServerTransport();
 

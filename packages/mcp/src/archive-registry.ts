@@ -1,3 +1,5 @@
+import { realpath } from 'node:fs/promises';
+import { basename, resolve } from 'node:path';
 import type { LoadedArchiveCollection, OpenedArchive } from '@herita/archive-core';
 import { openArchiveFromPath } from '@herita/archive-core/node';
 
@@ -5,6 +7,23 @@ export type MountedArchive = {
   mountId: string;
   sourcePath: string | null;
   archive: OpenedArchive;
+};
+
+export type ArchiveRegistryFromPathsOptions = {
+  /** true の場合、起動時チェックサム不一致のアーカイブも警告付きでマウントを許可する（既定: false＝拒否） */
+  allowTampered?: boolean;
+};
+
+const sanitizeMountId = (raw: string): string => {
+  const cleaned = raw
+    .trim()
+    .replace(/\.zip$/i, '')
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/^[.-]+|[.-]+$/g, '');
+  if (cleaned.length === 0 || /^\.+$/.test(cleaned)) {
+    return 'archive';
+  }
+  return cleaned.slice(0, 80);
 };
 
 /**
@@ -15,7 +34,10 @@ export class ArchiveRegistry {
   readonly #order: string[] = [];
 
   mount(archive: OpenedArchive, sourcePath: string | null = null): MountedArchive {
-    const baseId = archive.manifest.archiveId || 'archive';
+    // パス指定マウント時は信頼できない manifest.archiveId ではなくパス由来IDを使い、衝突・なりすましを防ぐ
+    const baseId = sourcePath
+      ? sanitizeMountId(basename(resolve(sourcePath)))
+      : sanitizeMountId(archive.manifest.archiveId || 'archive');
     let mountId = baseId;
     let suffix = 2;
     while (this.#mounts.has(mountId)) {
@@ -27,12 +49,28 @@ export class ArchiveRegistry {
     return entry;
   }
 
-  static async fromPaths(paths: readonly string[]): Promise<ArchiveRegistry> {
+  static async fromPaths(
+    paths: readonly string[],
+    options: ArchiveRegistryFromPathsOptions = {}
+  ): Promise<ArchiveRegistry> {
     const registry = new ArchiveRegistry();
+    const seenCanonicalPaths = new Set<string>();
+    const throwOnChecksumMismatch = options.allowTampered !== true;
     try {
       for (const p of paths) {
-        const archive = await openArchiveFromPath(p);
-        registry.mount(archive, p);
+        const canonical = await realpath(resolve(p)).catch(() => resolve(p));
+        if (seenCanonicalPaths.has(canonical)) {
+          throw new Error(`同一アーカイブ "${p}" が重複指定されています。`);
+        }
+        seenCanonicalPaths.add(canonical);
+        try {
+          const archive = await openArchiveFromPath(p, { throwOnChecksumMismatch });
+          registry.mount(archive, canonical);
+        } catch (error) {
+          throw new Error(
+            `アーカイブ "${p}" の読み込みに失敗しました: ${error instanceof Error ? error.message : String(error)}`
+          );
+        }
       }
       return registry;
     } catch (error) {

@@ -1,9 +1,14 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
+  buildArchiveBundle,
   encodeUtf8,
   MemoryArchiveSource,
   openArchive,
   ZipArchiveSource,
 } from '@herita/archive-core';
+import { ARCHIVE_FORMAT_VERSION } from '@herita/archive-format';
 import { buildPartialScopeArchive, buildSampleDemoArchive } from '@herita/test-fixtures';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -82,7 +87,7 @@ describe('@herita/mcp read-only server (protocol e2e)', () => {
         startupVerification: { signaturePathCount: number };
       }>;
       expect(archives).toHaveLength(1);
-      expect(archives[0]?.archiveId).toBe('herita-demo-2026-01');
+      expect(archives[0]?.archiveId).toBe('herita-demo');
       expect(archives[0]?.collections).toHaveLength(3);
       expect(archives[0]?.startupVerification.signaturePathCount).toBe(0);
 
@@ -195,7 +200,7 @@ describe('@herita/mcp read-only server (protocol e2e)', () => {
       expect(resources.resources.some((r) => r.uri === 'herita://archives')).toBe(true);
 
       const manifestRes = await client.readResource({
-        uri: 'herita://archive/herita-demo-2026-01/manifest',
+        uri: 'herita://archive/herita-demo/manifest',
       });
       const firstContent = manifestRes.contents[0] as { text?: string };
       expect(JSON.parse(firstContent.text ?? '{}').archiveId).toBe('herita-demo-2026-01');
@@ -274,6 +279,180 @@ describe('@herita/mcp read-only server (protocol e2e)', () => {
       await client.close();
       await server.close();
       await registry.closeAll();
+    }
+  });
+
+  it('rejects tampered archives by default in fromPaths, rejects unknown query fields, marks untrusted data, and strips pathological HTML linearly', async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), 'herita-mcp-test-'));
+    try {
+      const builtDemo = await buildSampleDemoArchive();
+      const validPath = join(tmpDir, 'valid.zip');
+      await writeFile(validPath, builtDemo.zipBytes);
+
+      // 同一パスの二重マウントを拒否し、エラーにパスを含むこと
+      await expect(ArchiveRegistry.fromPaths([validPath, validPath])).rejects.toThrow(/重複指定/);
+
+      // 起動時チェックサム不一致アーカイブを既定で拒否し、allowTampered: true で許可すること
+      const tamperedDir = join(tmpDir, 'tampered-dir');
+      const { mkdir } = await import('node:fs/promises');
+      const { dirname } = await import('node:path');
+      for (const [relPath, bytes] of builtDemo.entries.entries()) {
+        const full = join(tamperedDir, relPath);
+        await mkdir(dirname(full), { recursive: true });
+        await writeFile(full, relPath === 'README.md' ? encodeUtf8('tampered-readme') : bytes);
+      }
+      await expect(ArchiveRegistry.fromPaths([tamperedDir])).rejects.toThrow(tamperedDir);
+      const forcedRegistry = await ArchiveRegistry.fromPaths([tamperedDir], {
+        allowTampered: true,
+      });
+      await forcedRegistry.closeAll();
+
+      // 大量の未閉鎖 `<` を含む rich_text を線形時間で処理でき、未知フィールド指定が isError + 候補一覧を返すこと
+      const pathologicalBuilt = await buildArchiveBundle({
+        archiveId: 'herita-mcp-redos',
+        generator: { name: 'test', version: '1.1.0' },
+        createdAt: '2026-06-01T10:00:00.000Z',
+        source: {
+          system: 'generic',
+          sourceSystemId: 'example',
+          origin: 'https://example.invalid',
+          namespace: null,
+          executedBy: { id: 'u1', name: 'Tester' },
+        },
+        rootArchiveCollectionId: 'c001',
+        collections: [
+          {
+            archiveCollectionId: 'c001',
+            sourceCollectionId: 'col1',
+            name: 'Notes',
+            isRoot: true,
+            accessScope: 'full',
+            includeAttachments: false,
+            normalizedSchema: {
+              formatVersion: ARCHIVE_FORMAT_VERSION,
+              archiveCollectionId: 'c001',
+              sourceSystem: 'generic',
+              sourceSystemId: 'example',
+              sourceCollectionId: 'col1',
+              namespace: null,
+              name: 'Notes',
+              revision: '1',
+              fields: [{ code: 'html_note', label: 'Note', type: 'rich_text' }],
+            },
+            records: [{ recordId: '1', fields: { html_note: '<'.repeat(100_000) } }],
+          },
+        ],
+        relations: [],
+      });
+
+      const opened = await openArchive(
+        new MemoryArchiveSource(Object.fromEntries(pathologicalBuilt.entries.entries()))
+      );
+      const registry = new ArchiveRegistry();
+      registry.mount(opened, join(tmpDir, 'notes.zip'));
+      const server = createHeritaMcpServer(registry);
+      const client = new Client({ name: 'herita-mcp-hardening-test', version: '1.0.0' });
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+      try {
+        const start = performance.now();
+        const searchRes = parseToolJson(
+          await client.callTool({ name: 'search_records', arguments: { collection: 'c001' } })
+        );
+        expect(performance.now() - start).toBeLessThan(1_000);
+        expect(searchRes.dataTrust).toBe('untrusted_archive_data');
+
+        const badFilter = await client.callTool({
+          name: 'search_records',
+          arguments: {
+            collection: 'c001',
+            filters: [{ fieldCode: 'no_such_field', operator: 'eq', value: 'x' }],
+          },
+        });
+        expect(badFilter.isError).toBe(true);
+        const badFilterJson = parseToolJson(badFilter);
+        expect(badFilterJson.availableFields).toContain('html_note');
+
+        const badSort = await client.callTool({
+          name: 'search_records',
+          arguments: { collection: 'c001', sortField: 'no_such_sort' },
+        });
+        expect(badSort.isError).toBe(true);
+
+        // 256 KiB を超える巨大 1 レコード応答がサイズ上限内に収まり、records を 0 件に潰さず文字列切り詰めで救済すること
+        const largeRecBuilt = await buildArchiveBundle({
+          archiveId: 'herita-mcp-huge',
+          generator: { name: 'test', version: '1.1.0' },
+          source: {
+            system: 'generic',
+            sourceSystemId: 'example',
+            origin: 'https://example.invalid',
+            namespace: null,
+            executedBy: { id: 'u1', name: 'Tester' },
+          },
+          collections: [
+            {
+              archiveCollectionId: 'c001',
+              sourceCollectionId: 'col1',
+              name: 'Huge',
+              accessScope: 'full',
+              includeAttachments: false,
+              normalizedSchema: {
+                formatVersion: ARCHIVE_FORMAT_VERSION,
+                archiveCollectionId: 'c001',
+                sourceSystem: 'generic',
+                sourceSystemId: 'example',
+                sourceCollectionId: 'col1',
+                namespace: null,
+                name: 'Huge',
+                revision: '1',
+                fields: [{ code: 'big_text', label: 'Big', type: 'text' }],
+              },
+              records: [{ recordId: '1', fields: { big_text: 'A'.repeat(350_000) } }],
+            },
+          ],
+          relations: [],
+        });
+        const hugeOpened = await openArchive(
+          new MemoryArchiveSource(Object.fromEntries(largeRecBuilt.entries.entries()))
+        );
+        const hugeRegistry = new ArchiveRegistry();
+        // '.' パス指定でも mountId が '.' にならず安全な識別子に解決されること
+        const dotMount = hugeRegistry.mount(hugeOpened, '.');
+        expect(dotMount.mountId).not.toBe('.');
+        expect(dotMount.mountId).not.toBe('..');
+
+        const hugeServer = createHeritaMcpServer(hugeRegistry);
+        const hugeClient = new Client({ name: 'herita-mcp-huge-test', version: '1.0.0' });
+        const [hugeCt, hugeSt] = InMemoryTransport.createLinkedPair();
+        await Promise.all([hugeServer.connect(hugeSt), hugeClient.connect(hugeCt)]);
+        try {
+          const rawHugeRes = await hugeClient.callTool({
+            name: 'search_records',
+            arguments: { collection: 'c001', limit: 1 },
+          });
+          const rawText = (rawHugeRes.content as Array<{ text: string }>)[0]!.text;
+          expect(new TextEncoder().encode(rawText).byteLength).toBeLessThanOrEqual(256 * 1024);
+          const parsedHuge = JSON.parse(rawText) as {
+            truncated?: boolean;
+            records?: Array<{ recordId: string }>;
+          };
+          expect(parsedHuge.truncated).toBe(true);
+          expect(parsedHuge.records).toHaveLength(1);
+          expect(parsedHuge.records![0]!.recordId).toBe('1');
+        } finally {
+          await hugeClient.close();
+          await hugeServer.close();
+          await hugeRegistry.closeAll();
+        }
+      } finally {
+        await client.close();
+        await server.close();
+        await registry.closeAll();
+      }
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
     }
   });
 });

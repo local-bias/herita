@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { constants as fsConstants } from 'node:fs';
+import { type BigIntStats, constants as fsConstants } from 'node:fs';
 import {
   lstat,
   mkdir,
@@ -10,7 +10,6 @@ import {
   rename,
   rm,
   stat,
-  writeFile,
 } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -57,12 +56,13 @@ const HELP_TEXT = `herita CLI v${CLI_VERSION} (format v${ARCHIVE_FORMAT_VERSION}
       checksums.json に基づく全ファイルの SHA-256 整合性検証を実行する
       （正常: 終了コード 0 / 改変・欠損・未登録ファイルあり: 終了コード 1）
 
-  herita query <archive> --collection <col> [--search <text>] [--sort <field:asc|desc>] [--limit <n>] [--offset <n>] [--json]
+  herita query <archive> --collection <col> [--search <text>] [--sort <field[:asc|desc]>] [--limit <n>] [--offset <n>] [--json]
       指定コレクションのレコードを全文検索（1文字〜対応）・並べ替えして表示する
-      （--sort の field に "_id" を指定すると主キー順。スキーマに同名フィールドがあればそちらを優先）
+      （--sort の方向を省略した場合は降順 desc。field に "_id" を指定すると主キー順）
 
-  herita export <archive> --collection <col> [--format <csv|json>] [--json-mode <canonical|source_raw>] [--out <file>] [--search <text>] [--no-bom]
-      指定コレクションのレコードを CSV（既定 UTF-8 BOM付き）または JSON へ再出力する
+  herita export <archive> --collection <col> [--format <csv|json>] [--json-mode <canonical|source_raw>] [--out <file>] [--search <text>] [--no-bom] [--raw-csv]
+      指定コレクションのレコードを CSV（既定 UTF-8 BOM付き・数式無害化あり）または JSON へ再出力する
+      （--raw-csv を指定すると CSV の数式無害化を無効化し原値のまま出力）
 
   herita migrate <archive> --out <file.zip> [--allow-tampered] [--json]
       旧プロトタイプ形式（apps/ 構造）または既存アーカイブを検証のうえ現行 v${ARCHIVE_FORMAT_VERSION} 形式 ZIP へ移行・再構築する
@@ -83,6 +83,52 @@ class CliUsageError extends Error {
 }
 
 const isStrictNonNegativeInt = (raw: string): boolean => /^\d+$/.test(raw);
+
+/** 端末制御文字・ANSI エスケープシーケンスを無害化してテキスト出力の安全性を保つ。 */
+const sanitizeTerminalText = (value: string): string => {
+  let out = '';
+  let i = 0;
+  while (i < value.length) {
+    const code = value.charCodeAt(i);
+    // ESC (0x1b): CSI (\x1b[...) または OSC (\x1b]...\x07 / \x1b\\) をスキップ
+    if (code === 0x1b) {
+      const next = value.charCodeAt(i + 1);
+      if (next === 0x5b) {
+        // CSI: 0x40..0x7e で終端
+        i += 2;
+        while (i < value.length) {
+          const c = value.charCodeAt(i++);
+          if (c >= 0x40 && c <= 0x7e) break;
+        }
+        continue;
+      }
+      if (next === 0x5d) {
+        // OSC: BEL (0x07) または ST (ESC \) で終端
+        i += 2;
+        while (i < value.length) {
+          const c = value.charCodeAt(i++);
+          if (c === 0x07) break;
+          if (c === 0x1b && value.charCodeAt(i) === 0x5c) {
+            i++;
+            break;
+          }
+        }
+        continue;
+      }
+      i++;
+      continue;
+    }
+    // タブ (0x09) 以外の C0 / DEL / C1 制御文字を空白化
+    if ((code < 0x20 && code !== 0x09) || (code >= 0x7f && code <= 0x9f)) {
+      out += ' ';
+      i++;
+      continue;
+    }
+    out += value[i]!;
+    i++;
+  }
+  return out;
+};
 
 const MAX_SYMLINK_DEPTH = 40;
 
@@ -144,10 +190,10 @@ const resolveCanonicalPathForCheck = async (targetPath: string): Promise<string>
  */
 const scanDirectoryTreeInodes = async (
   dirPath: string,
-  targetFileInode: { dev: number; ino: number } | null
+  targetFileInode: { dev: bigint; ino: bigint } | null
 ): Promise<{ dirInodes: Set<string>; matchesTargetFile: boolean }> => {
   const dirInodes = new Set<string>();
-  const rootStat = await lstat(dirPath).catch(() => null);
+  const rootStat = await lstat(dirPath, { bigint: true }).catch(() => null);
   if (rootStat?.isDirectory()) {
     dirInodes.add(`${rootStat.dev}:${rootStat.ino}`);
   }
@@ -159,7 +205,7 @@ const scanDirectoryTreeInodes = async (
     if (!names) continue;
     for (const name of names) {
       const fullPath = join(currentDir, name);
-      const entryStat = await lstat(fullPath).catch(() => null);
+      const entryStat = await lstat(fullPath, { bigint: true }).catch(() => null);
       if (!entryStat) continue;
       if (entryStat.isDirectory()) {
         dirInodes.add(`${entryStat.dev}:${entryStat.ino}`);
@@ -188,7 +234,7 @@ const hasAncestorMatchingDirInodes = async (
   if (inputDirInodes.size === 0) return false;
   let probe = dirname(candidatePath);
   for (;;) {
-    const probeStat = await stat(probe).catch(() => null);
+    const probeStat = await stat(probe, { bigint: true }).catch(() => null);
     if (probeStat?.isDirectory() && inputDirInodes.has(`${probeStat.dev}:${probeStat.ino}`)) {
       return true;
     }
@@ -214,7 +260,7 @@ const assertSafeOutputPath = async (
 ): Promise<{
   canonicalInput: string;
   canonicalOut: string;
-  inStat: Awaited<ReturnType<typeof stat>> | null;
+  inStat: BigIntStats | null;
 }> => {
   const inputPath = resolve(inputArg);
   const outPath = resolve(outArg);
@@ -233,8 +279,8 @@ const assertSafeOutputPath = async (
     );
   }
   const [inStat, outStat] = await Promise.all([
-    stat(canonicalInput).catch(() => null),
-    stat(canonicalOut).catch(() => null),
+    stat(canonicalInput, { bigint: true }).catch(() => null),
+    stat(canonicalOut, { bigint: true }).catch(() => null),
   ]);
   if (
     inStat !== null &&
@@ -282,14 +328,15 @@ const writeOutputFileSafely = async (
   const finalPath = join(realParent, basename(checked.canonicalOut));
   const rechecked = await assertSafeOutputPath(inputArg, finalPath);
 
+  const noFollowFlag = fsConstants.O_NOFOLLOW ?? 0;
   const existingStat = await stat(finalPath).catch(() => null);
   if (existingStat !== null && !existingStat.isFile()) {
     if (existingStat.isDirectory()) {
       throw new CliUsageError(`出力先がディレクトリを指しています: ${finalPath}`);
     }
-    const fh = await open(finalPath, fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW);
+    const fh = await open(finalPath, fsConstants.O_WRONLY | noFollowFlag);
     try {
-      const fdStat = await fh.stat();
+      const fdStat = await fh.stat({ bigint: true });
       if (fdStat.isFile() || fdStat.isDirectory()) {
         throw new CliUsageError(
           '出力先の種類が検証後に変化したため書き込みを中断しました。別の出力先を指定してください。'
@@ -317,7 +364,7 @@ const writeOutputFileSafely = async (
   );
   const fh = await open(
     tmpPath,
-    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollowFlag,
     0o666
   );
   let renamed = false;
@@ -461,6 +508,7 @@ const handleInspect = async (args: string[], io: CliIo): Promise<number> => {
             manifest: archive.manifest,
             relationCount: archive.relations.length,
             startupVerification: archive.startupVerification,
+            warnings: archive.warnings,
           },
           null,
           2
@@ -477,12 +525,12 @@ const handleInspect = async (args: string[], io: CliIo): Promise<number> => {
           ? '（旧 v1.0.0 中間形式・互換読込モード。`herita migrate` で現行形式へ変換可能）'
           : '';
     const lines: string[] = [
-      `アーカイブID: ${manifest.archiveId}`,
-      `形式バージョン: ${manifest.formatVersion}${formatNote}`,
-      `読み込み元: ${archive.source.label} (${archive.source.kind})`,
-      `作成日時: ${manifest.createdAt} (${manifest.timezone})`,
-      `取得元: ${manifest.source.system} (${manifest.source.origin})`,
-      `実行アカウント: ${manifest.source.executedBy.name} (${manifest.source.executedBy.id})`,
+      `アーカイブID: ${sanitizeTerminalText(manifest.archiveId)}`,
+      `形式バージョン: ${sanitizeTerminalText(manifest.formatVersion)}${formatNote}`,
+      `読み込み元: ${sanitizeTerminalText(archive.source.label)} (${archive.source.kind})`,
+      `作成日時: ${sanitizeTerminalText(manifest.createdAt)} (${sanitizeTerminalText(manifest.timezone)})`,
+      `取得元: ${sanitizeTerminalText(manifest.source.system)} (${sanitizeTerminalText(manifest.source.origin)})`,
+      `実行アカウント: ${sanitizeTerminalText(manifest.source.executedBy.name)} (${sanitizeTerminalText(manifest.source.executedBy.id)})`,
       `取得ステータス: ${manifest.status}`,
       `起動時整合性: ${startupVerification.status} (${startupVerification.verifiedCount}/${startupVerification.totalTrackedCount} 検証済み)`,
       '',
@@ -492,21 +540,24 @@ const handleInspect = async (args: string[], io: CliIo): Promise<number> => {
     for (const col of manifest.collections) {
       const rootMark = col.isRoot ? ' [起点]' : '';
       lines.push(
-        `  - ${col.archiveCollectionId} (#${col.sourceCollectionId}) ${col.name}${rootMark}: ${col.exportedRecordCount}件 / 添付 ${col.attachmentSavedCount}/${col.attachmentCount} / ${formatAccessScope(col.accessScope)} / ${col.status}`
+        `  - ${sanitizeTerminalText(col.archiveCollectionId)} (#${sanitizeTerminalText(col.sourceCollectionId)}) ${sanitizeTerminalText(col.name)}${rootMark}: ${col.exportedRecordCount}件 / 添付 ${col.attachmentSavedCount}/${col.attachmentCount} / ${formatAccessScope(col.accessScope)} / ${col.status}`
       );
     }
 
     if (manifest.excludedCollections.length > 0) {
       lines.push('', `未収録の関連コレクション (${manifest.excludedCollections.length}):`);
       for (const ex of manifest.excludedCollections) {
-        lines.push(`  - #${ex.sourceCollectionId} ${ex.name ?? '(名称不明)'} (${ex.reason})`);
+        lines.push(
+          `  - #${sanitizeTerminalText(ex.sourceCollectionId)} ${sanitizeTerminalText(ex.name ?? '(名称不明)')} (${sanitizeTerminalText(ex.reason)})`
+        );
       }
     }
 
-    if (manifest.warnings.length > 0) {
-      lines.push('', `警告 (${manifest.warnings.length}):`);
-      for (const w of manifest.warnings) {
-        lines.push(`  - ${w}`);
+    const allWarnings = [...manifest.warnings, ...archive.warnings];
+    if (allWarnings.length > 0) {
+      lines.push('', `警告 (${allWarnings.length}):`);
+      for (const w of allWarnings) {
+        lines.push(`  - ${sanitizeTerminalText(w)}`);
       }
     }
 
@@ -547,13 +598,15 @@ const handleVerify = async (args: string[], io: CliIo): Promise<number> => {
           `検証ステータス: ${report.status} (${report.verifiedCount}/${report.totalTrackedCount} ファイル一致)\n`
         );
         for (const m of report.mismatches) {
-          io.stdout(`  [不一致] ${m.path}: ${m.reason}\n`);
+          io.stdout(
+            `  [不一致] ${sanitizeTerminalText(m.path)}: ${m.reason}${m.errorMessage ? ` (${sanitizeTerminalText(m.errorMessage)})` : ''}\n`
+          );
         }
         for (const u of report.unlistedPaths) {
-          io.stdout(`  [未登録] ${u}\n`);
+          io.stdout(`  [未登録] ${sanitizeTerminalText(u)}\n`);
         }
         for (const s of report.signaturePaths) {
-          io.stdout(`  [外部署名（SHA-256 対象外・署名未検証）] ${s}\n`);
+          io.stdout(`  [外部署名（SHA-256 対象外・署名未検証）] ${sanitizeTerminalText(s)}\n`);
         }
       }
       return report.status === 'valid' ? 0 : 1;
@@ -575,7 +628,7 @@ const handleVerify = async (args: string[], io: CliIo): Promise<number> => {
         )}\n`
       );
     } else if (!parsed.values.quiet) {
-      io.stderr(`エラー: ${message}\n`);
+      io.stderr(`エラー: ${sanitizeTerminalText(message)}\n`);
     }
     return 1;
   }
@@ -663,7 +716,7 @@ const handleQuery = async (args: string[], io: CliIo): Promise<number> => {
     }
 
     for (const w of warnings) {
-      io.stderr(`${w}\n`);
+      io.stderr(`${sanitizeTerminalText(w)}\n`);
     }
 
     const previewFields = collection.schema.fields
@@ -674,7 +727,7 @@ const handleQuery = async (args: string[], io: CliIo): Promise<number> => {
       .slice(0, 4);
 
     io.stdout(
-      `${collection.manifest.name} (${collection.manifest.archiveCollectionId}) — 該当 ${result.total} 件中 ${result.records.length} 件表示 (offset=${offset})\n`
+      `${sanitizeTerminalText(collection.manifest.name)} (${sanitizeTerminalText(collection.manifest.archiveCollectionId)}) — 該当 ${result.total} 件中 ${result.records.length} 件表示 (offset=${offset})\n`
     );
     for (const rec of result.records) {
       const summary = previewFields
@@ -686,10 +739,10 @@ const handleQuery = async (args: string[], io: CliIo): Promise<number> => {
               : val !== null && val !== undefined
                 ? JSON.stringify(val)
                 : '';
-          return `${f.label}=${str}`;
+          return `${sanitizeTerminalText(f.label)}=${sanitizeTerminalText(str)}`;
         })
         .join(' | ');
-      io.stdout(`  #${rec.recordId}  ${summary}\n`);
+      io.stdout(`  #${sanitizeTerminalText(rec.recordId)}  ${summary}\n`);
     }
     return 0;
   } finally {
@@ -709,6 +762,7 @@ const handleExport = async (args: string[], io: CliIo): Promise<number> => {
       out: { type: 'string', short: 'o' },
       search: { type: 'string', short: 's' },
       'no-bom': { type: 'boolean', default: false },
+      'raw-csv': { type: 'boolean', default: false },
     },
   });
   if (parsed.values.help) {
@@ -730,6 +784,10 @@ const handleExport = async (args: string[], io: CliIo): Promise<number> => {
     throw new CliUsageError('--json-mode は canonical または source_raw を指定してください。');
   }
 
+  if (parsed.values.out !== undefined && parsed.values.out.trim() === '') {
+    throw new CliUsageError('--out には空でない出力先ファイルパスを指定してください。');
+  }
+
   if (parsed.values.out) {
     await assertSafeOutputPath(targetPath, parsed.values.out);
   }
@@ -744,7 +802,7 @@ const handleExport = async (args: string[], io: CliIo): Promise<number> => {
     }
 
     for (const w of collectIntegrityAndScopeWarnings(archive, collection)) {
-      io.stderr(`${w}\n`);
+      io.stderr(`${sanitizeTerminalText(w)}\n`);
     }
 
     const records = parsed.values.search
@@ -755,13 +813,14 @@ const handleExport = async (args: string[], io: CliIo): Promise<number> => {
       format === 'csv'
         ? exportRecordsToCsv(records, collection.schema.fields, {
             includeBom: !parsed.values['no-bom'],
+            sanitizeFormulas: !parsed.values['raw-csv'],
           })
         : exportRecordsToJson(records, { mode: jsonMode });
 
     if (parsed.values.out) {
       const outPath = await writeOutputFileSafely(targetPath, parsed.values.out, output);
       io.stderr(
-        `${collection.manifest.name} から ${records.length} 件を ${outPath} へ出力しました (${format.toUpperCase()})。\n`
+        `${sanitizeTerminalText(collection.manifest.name)} から ${records.length} 件を ${sanitizeTerminalText(outPath)} へ出力しました (${format.toUpperCase()})。\n`
       );
     } else {
       io.stdout(output);
@@ -794,7 +853,7 @@ const handleMigrate = async (args: string[], io: CliIo): Promise<number> => {
     );
   }
   const outArg = parsed.values.out ?? parsed.positionals[1];
-  if (!outArg) {
+  if (!outArg || outArg.trim() === '') {
     throw new CliUsageError(
       '出力先 ZIP ファイルパス（例: --out ./migrated.herita.zip）を指定してください。'
     );
@@ -869,18 +928,49 @@ const handleSample = async (args: string[], io: CliIo): Promise<number> => {
     return 0;
   }
   const outArg = parsed.values.out ?? parsed.positionals[0];
-  if (!outArg) {
+  if (!outArg || outArg.trim() === '') {
     throw new CliUsageError(
       '出力先ファイルパス（例: --out ./sample-archive.zip）を指定してください。'
     );
   }
 
-  const built = await buildSampleDemoArchive();
   const outPath = resolve(outArg);
+  const existingOutStat = await lstat(outPath).catch(() => null);
+  if (existingOutStat?.isDirectory()) {
+    throw new CliUsageError(
+      `出力先にはディレクトリではなくファイルパスを指定してください: ${outPath}`
+    );
+  }
+  const built = await buildSampleDemoArchive();
   await mkdir(dirname(outPath), { recursive: true });
-  await writeFile(outPath, built.zipBytes);
+  const realParent = await realpath(dirname(outPath));
+  const finalPath = join(realParent, basename(outPath));
+  const noFollowFlag = fsConstants.O_NOFOLLOW ?? 0;
+  const tmpPath = join(
+    realParent,
+    `.herita-sample-${process.pid}-${Date.now()}-${randomBytes(6).toString('hex')}.tmp`
+  );
+  const fh = await open(
+    tmpPath,
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollowFlag,
+    0o666
+  );
+  let renamed = false;
+  try {
+    try {
+      await fh.writeFile(built.zipBytes);
+    } finally {
+      await fh.close();
+    }
+    await rename(tmpPath, finalPath);
+    renamed = true;
+  } finally {
+    if (!renamed) {
+      await rm(tmpPath, { force: true }).catch(() => {});
+    }
+  }
   io.stdout(
-    `サンプルアーカイブを生成しました: ${outPath} (${built.manifest.collections.length}コレクション, ${built.zipBytes.byteLength} bytes)\n`
+    `サンプルアーカイブを生成しました: ${finalPath} (${built.manifest.collections.length}コレクション, ${built.zipBytes.byteLength} bytes)\n`
   );
   return 0;
 };
@@ -917,7 +1007,7 @@ export const runCli = async (argv: readonly string[], io: CliIo = DEFAULT_IO): P
         return await handleSample(rest, io);
       default:
         io.stderr(
-          `エラー: 未知のサブコマンド "${command}" です。"herita --help" を参照してください。\n`
+          `エラー: 未知のサブコマンド "${sanitizeTerminalText(command)}" です。"herita --help" を参照してください。\n`
         );
         return 2;
     }
@@ -926,7 +1016,8 @@ export const runCli = async (argv: readonly string[], io: CliIo = DEFAULT_IO): P
     const isUsage =
       error instanceof CliUsageError ||
       (typeof code === 'string' && code.startsWith('ERR_PARSE_ARGS_'));
-    io.stderr(`エラー: ${error instanceof Error ? error.message : String(error)}\n`);
+    const message = error instanceof Error ? error.message : String(error);
+    io.stderr(`エラー: ${sanitizeTerminalText(message)}\n`);
     return isUsage ? 2 : 1;
   }
 };

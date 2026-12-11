@@ -317,5 +317,78 @@ describe('@herita/cli', () => {
         }),
       ])
     );
+
+    // --out '' は黙って標準出力へ落とさず終了コード 2 で拒否すること
+    const emptyOutCap = createCaptureIo();
+    expect(await runCli(['export', zipPath, '--out', ''], emptyOutCap.io)).toBe(2);
+
+    // export CSV 既定の数式サニタイズ vs --raw-csv、および ANSI/OSC 制御文字サニタイズ（stdout/stderr）と inspect --json の warnings
+    const formulaDir = join(dir, 'formula-archive');
+    const { buildArchiveBundle } = await import('@herita/archive-core');
+    const { ARCHIVE_FORMAT_VERSION } = await import('@herita/archive-format');
+    const formulaBuilt = await buildArchiveBundle({
+      archiveId: 'herita-cli-sec',
+      generator: { name: 'test', version: '1.1.0' },
+      source: {
+        system: 'generic',
+        sourceSystemId: 'example',
+        origin: 'https://example.invalid',
+        namespace: null,
+        executedBy: { id: 'u1', name: 'Tester' },
+      },
+      collections: [
+        {
+          archiveCollectionId: 'c001',
+          sourceCollectionId: 'col1',
+          name: '危険\x1b]52;c;evil\x07コレクション',
+          accessScope: 'scoped',
+          includeAttachments: false,
+          normalizedSchema: {
+            formatVersion: ARCHIVE_FORMAT_VERSION,
+            archiveCollectionId: 'c001',
+            sourceSystem: 'generic',
+            sourceSystemId: 'example',
+            sourceCollectionId: 'col1',
+            namespace: null,
+            name: '危険\x1b]52;c;evil\x07コレクション',
+            revision: '1',
+            fields: [{ code: 'formula', label: '=HEADER', type: 'text' }],
+          },
+          records: [{ recordId: '1', fields: { formula: '=CMD()' } }],
+        },
+      ],
+      relations: [],
+    });
+    for (const [relPath, bytes] of formulaBuilt.entries.entries()) {
+      const full = join(formulaDir, relPath);
+      await mkdir(dirname(full), { recursive: true });
+      await writeFile(full, bytes);
+    }
+    // 破損した任意 layout.json を配置して inspect --json に warnings が出ることを確認
+    await writeFile(join(formulaDir, 'collections/c001/layout.json'), '{broken-json', 'utf8');
+
+    const safeCsvCap = createCaptureIo();
+    expect(await runCli(['export', formulaDir, '--format', 'csv', '--no-bom'], safeCsvCap.io)).toBe(
+      0
+    );
+    expect(safeCsvCap.getOut()).toContain("'=HEADER");
+    expect(safeCsvCap.getOut()).toContain("'=CMD()");
+    // stderr 警告内の OSC シーケンスも除去されること
+    expect(safeCsvCap.getErr()).not.toContain('\x1b');
+    expect(safeCsvCap.getErr()).not.toContain('\x07');
+
+    const rawCsvCap = createCaptureIo();
+    expect(
+      await runCli(['export', formulaDir, '--format', 'csv', '--no-bom', '--raw-csv'], rawCsvCap.io)
+    ).toBe(0);
+    expect(rawCsvCap.getOut()).toContain('=HEADER');
+    expect(rawCsvCap.getOut()).toContain('=CMD()');
+    expect(rawCsvCap.getOut()).not.toContain("'=CMD()");
+
+    const inspectJsonCap = createCaptureIo();
+    expect(await runCli(['inspect', formulaDir, '--json'], inspectJsonCap.io)).toBe(0);
+    const inspected = JSON.parse(inspectJsonCap.getOut()) as { warnings?: string[] };
+    expect(Array.isArray(inspected.warnings)).toBe(true);
+    expect(inspected.warnings!.some((w) => w.includes('layout.json'))).toBe(true);
   });
 });
