@@ -15,6 +15,11 @@ export type CsvExportOptions = {
   includeBom?: boolean;
   /** 出力対象フィールドコードの配列（省略時は主キー列 + スキーマ全フィールド） */
   fieldCodes?: readonly string[];
+  /**
+   * Excel 等で数式として解釈され得る先頭文字（`=`, `+`, `-`, `@`, タブ, CR）を持つセルの先頭に `'` を前置して無害化するか（既定: true）。
+   * 原値そのままの CSV が必要な場合は明示的に `false` を指定する。
+   */
+  sanitizeFormulas?: boolean;
 };
 
 export type JsonExportOptions = {
@@ -25,11 +30,14 @@ export type JsonExportOptions = {
   mode?: 'canonical' | 'source_raw';
 };
 
-const escapeCsvCell = (value: string): string => {
-  if (/[",\r\n]/.test(value)) {
-    return `"${value.replace(/"/g, '""')}"`;
+const CSV_FORMULA_PREFIX_RE = /^(?:[\t\r]|\s*[=+\-@])/;
+
+const escapeCsvCell = (value: string, sanitizeFormulas: boolean): string => {
+  const safeValue = sanitizeFormulas && CSV_FORMULA_PREFIX_RE.test(value) ? `'${value}` : value;
+  if (/[",\r\n]/.test(safeValue)) {
+    return `"${safeValue.replace(/"/g, '""')}"`;
   }
-  return value;
+  return safeValue;
 };
 
 const toTrimmedNonEmpty = (v: unknown): string | null => {
@@ -98,7 +106,12 @@ const formatCanonicalValueForCsv = (
       return (value as CanonicalEntity[])
         .map((item) => {
           if (!item || typeof item !== 'object') return '';
-          return String(item.name ?? item.code ?? item.id ?? '');
+          return (
+            toTrimmedNonEmpty(item.name) ??
+            toTrimmedNonEmpty(item.code) ??
+            toTrimmedNonEmpty(item.id) ??
+            ''
+          );
         })
         .filter(Boolean)
         .join('; ');
@@ -155,7 +168,12 @@ const formatCanonicalValueForCsv = (
       typeof entity.code === 'string' ||
       typeof entity.id === 'string'
     ) {
-      return String(entity.name ?? entity.code ?? entity.id ?? '');
+      return (
+        toTrimmedNonEmpty(entity.name) ??
+        toTrimmedNonEmpty(entity.code) ??
+        toTrimmedNonEmpty(entity.id) ??
+        ''
+      );
     }
     return JSON.stringify(value);
   }
@@ -211,6 +229,7 @@ export const exportRecordsToCsv = (
   options: CsvExportOptions = {}
 ): string => {
   const includeBom = options.includeBom ?? true;
+  const sanitizeFormulas = options.sanitizeFormulas ?? true;
   const fieldMap = new Map<string, NormalizedField>();
   for (const field of schemaFields) {
     fieldMap.set(field.code, field);
@@ -231,20 +250,20 @@ export const exportRecordsToCsv = (
   }
 
   const lines: string[] = [];
-  lines.push(columns.map((c) => escapeCsvCell(c.label)).join(','));
+  lines.push(columns.map((c) => escapeCsvCell(c.label, sanitizeFormulas)).join(','));
 
   for (const stored of records) {
     const row = columns.map((col) => {
       if (typeof col.code === 'symbol') {
-        return escapeCsvCell(stored.recordId);
+        return escapeCsvCell(stored.recordId, sanitizeFormulas);
       }
       if (col.schema && resolveFieldType(col.schema.type) === 'record_id') {
-        return escapeCsvCell(
-          stored.fields[col.code] !== undefined ? String(stored.fields[col.code]) : stored.recordId
-        );
+        const raw = stored.fields[col.code];
+        return escapeCsvCell(raw != null ? String(raw) : stored.recordId, sanitizeFormulas);
       }
       return escapeCsvCell(
-        formatCanonicalValueForCsv(stored.fields[col.code], col.schema, stored.fields)
+        formatCanonicalValueForCsv(stored.fields[col.code], col.schema, stored.fields),
+        sanitizeFormulas
       );
     });
     lines.push(row.join(','));

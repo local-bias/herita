@@ -371,10 +371,11 @@ const readAndVerifyOptionalJson = async (
   path: string,
   checksums: ArchiveChecksumsFile,
   mismatches: ChecksumMismatch[],
+  warnings: string[],
   checkBytes: (path: string, bytes: Uint8Array) => Promise<void>
 ): Promise<{ exists: boolean; data: unknown | undefined }> => {
   if (!source.hasEntry(path)) {
-    const expected = checksums.entries[path];
+    const expected = Object.hasOwn(checksums.entries, path) ? checksums.entries[path] : undefined;
     if (expected) {
       mismatches.push({
         path,
@@ -389,7 +390,10 @@ const readAndVerifyOptionalJson = async (
   await checkBytes(path, rawBytes);
   try {
     return { exists: true, data: JSON.parse(decodeUtf8(rawBytes)) };
-  } catch {
+  } catch (error) {
+    warnings.push(
+      `Optional file "${path}" could not be parsed as JSON and was ignored: ${error instanceof Error ? error.message : String(error)}`
+    );
     return { exists: true, data: undefined };
   }
 };
@@ -410,6 +414,7 @@ export const loadLegacyAppsArchive = async (params: {
   rawRelations: unknown;
   checksums: ArchiveChecksumsFile;
   mismatches: ChecksumMismatch[];
+  warnings?: string[];
   checkBytes: (path: string, bytes: Uint8Array) => Promise<void>;
   options: OpenArchiveOptions;
   createLoadError: (message: string) => Error;
@@ -424,6 +429,7 @@ export const loadLegacyAppsArchive = async (params: {
     options,
     createLoadError,
   } = params;
+  const warnings = params.warnings ?? [];
 
   const legacyManifest = LegacyManifestSchema.parse(rawManifest);
   const legacyRelationsFile = LegacyRelationsFileSchema.parse(rawRelations);
@@ -467,6 +473,7 @@ export const loadLegacyAppsArchive = async (params: {
         paths.sourceSchema,
         checksums,
         mismatches,
+        warnings,
         checkBytes
       );
 
@@ -484,6 +491,7 @@ export const loadLegacyAppsArchive = async (params: {
         paths.layout,
         checksums,
         mismatches,
+        warnings,
         checkBytes
       );
       let layout: NormalizedLayoutFile | undefined;
@@ -504,6 +512,7 @@ export const loadLegacyAppsArchive = async (params: {
         paths.views,
         checksums,
         mismatches,
+        warnings,
         checkBytes
       );
       let views: NormalizedViewsFile | undefined;
@@ -522,6 +531,7 @@ export const loadLegacyAppsArchive = async (params: {
         paths.appSettings,
         checksums,
         mismatches,
+        warnings,
         checkBytes
       );
       if (appSettingsRes.exists) {
@@ -533,6 +543,7 @@ export const loadLegacyAppsArchive = async (params: {
         paths.actions,
         checksums,
         mismatches,
+        warnings,
         checkBytes
       );
       if (actionsRes.exists) {

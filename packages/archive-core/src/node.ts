@@ -1,5 +1,5 @@
 import { constants as fsConstants } from 'node:fs';
-import { type FileHandle, lstat, open, readdir } from 'node:fs/promises';
+import { type FileHandle, lstat, open, readdir, realpath } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import {
   ARCHIVE_ROOT_FILES,
@@ -281,20 +281,14 @@ export const openArchiveSourceFromPath = async (
   const absPath = resolve(targetPath);
   const info = await lstat(absPath);
   if (info.isSymbolicLink()) {
-    // トップレベルパスのシンボリックリンクは解決後が通常ファイル/ディレクトリであれば許可しない方が安全か？
-    // 利用者が symlink 経由でアーカイブを指定するケースもあるため、通常ファイル/ディレクトリのみ受け入れる
-    const resolvedInfo = await open(absPath, fsConstants.O_RDONLY).then(async (h) => {
-      try {
-        return await h.stat();
-      } finally {
-        await h.close();
-      }
-    });
+    // 利用者が symlink 経由でアーカイブを指定するケースもあるため、実体パスへ解決したうえで通常ファイル/ディレクトリのみ受け入れる
+    const resolvedPath = await realpath(absPath);
+    const resolvedInfo = await lstat(resolvedPath);
     if (resolvedInfo.isDirectory()) {
-      return NodeDirectoryArchiveSource.open(absPath, options?.directoryOptions);
+      return NodeDirectoryArchiveSource.open(resolvedPath, options?.directoryOptions);
     }
     if (resolvedInfo.isFile()) {
-      return NodeZipFileArchiveSource.open(absPath, options?.zipLimits);
+      return NodeZipFileArchiveSource.open(resolvedPath, options?.zipLimits);
     }
     throw new Error(`Unsupported archive target type (expected file or directory): ${absPath}`);
   }

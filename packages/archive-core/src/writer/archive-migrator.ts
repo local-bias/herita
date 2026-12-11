@@ -17,6 +17,7 @@ import { decodeUtf8 } from '../crypto/checksum.ts';
 import {
   type ArchiveFormatVariant,
   ArchiveIntegrityError,
+  ArchiveLoadError,
   type ArchiveVerificationReport,
   openArchive,
   verifyArchiveSource,
@@ -58,9 +59,12 @@ export type MigrateArchiveResult = {
   collectionIdMap: Record<string, string>;
 };
 
+declare const __HERITA_ARCHIVE_CORE_VERSION__: string | undefined;
+
 const DEFAULT_MIGRATOR_GENERATOR = {
   name: 'herita-migrator',
-  version: '1.1.0',
+  version:
+    typeof __HERITA_ARCHIVE_CORE_VERSION__ === 'string' ? __HERITA_ARCHIVE_CORE_VERSION__ : '1.2.1',
 } as const;
 
 const attachmentLookupKey = (parts: {
@@ -154,15 +158,38 @@ export const migrateArchive = async (
       const colDir = opened.getCollectionDir(oldId);
       const colExtraWarnings: string[] = [];
 
-      // source-schema.json の無加工引き継ぎ
+      // source-schema.json の無加工引き継ぎ（破損時は allowTampered でなければ失敗させ、黙って消失するのを防ぐ）
       let sourceSchema: unknown;
       const sourceSchemaPath = `${colDir}/source-schema.json`;
       if (source.hasEntry(sourceSchemaPath)) {
         try {
           sourceSchema = JSON.parse(decodeUtf8(await source.readBytes(sourceSchemaPath)));
-        } catch {
+        } catch (error) {
+          const msg = `source-schema.json (${sourceSchemaPath}) の解析に失敗しました: ${error instanceof Error ? error.message : String(error)}`;
+          if (!allowTampered) {
+            throw new ArchiveLoadError(msg);
+          }
+          colExtraWarnings.push(`${msg}（allowTampered=true のためスキップしました）`);
           sourceSchema = undefined;
         }
+      }
+
+      // layout.json / views.json が存在するのに解析に失敗していた場合も黙って消失させない
+      const layoutPath = `${colDir}/layout.json`;
+      if (source.hasEntry(layoutPath) && col.layout === undefined) {
+        const msg = `layout.json (${layoutPath}) が破損またはスキーマ不適合のため引き継げませんでした。`;
+        if (!allowTampered) {
+          throw new ArchiveLoadError(msg);
+        }
+        colExtraWarnings.push(`${msg}（allowTampered=true のためスキップしました）`);
+      }
+      const viewsPath = `${colDir}/views.json`;
+      if (source.hasEntry(viewsPath) && col.views === undefined) {
+        const msg = `views.json (${viewsPath}) が破損またはスキーマ不適合のため引き継げませんでした。`;
+        if (!allowTampered) {
+          throw new ArchiveLoadError(msg);
+        }
+        colExtraWarnings.push(`${msg}（allowTampered=true のためスキップしました）`);
       }
 
       // layout / views 以外の追加成果物（appSettings / actions 等）の引き継ぎ

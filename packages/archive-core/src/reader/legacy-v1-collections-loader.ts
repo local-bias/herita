@@ -215,11 +215,12 @@ const readAndVerifyOptionalParsedJson = async <T>(
   path: string,
   checksums: ArchiveChecksumsFile,
   mismatches: ChecksumMismatch[],
+  warnings: string[],
   checkBytes: (path: string, bytes: Uint8Array) => Promise<void>,
   parser: { safeParse: (input: unknown) => { success: true; data: T } | { success: false } }
 ): Promise<T | undefined> => {
   if (!source.hasEntry(path)) {
-    const expected = checksums.entries[path];
+    const expected = Object.hasOwn(checksums.entries, path) ? checksums.entries[path] : undefined;
     if (expected) {
       mismatches.push({
         path,
@@ -235,8 +236,15 @@ const readAndVerifyOptionalParsedJson = async <T>(
   try {
     const parsedJson: unknown = JSON.parse(decodeUtf8(rawBytes));
     const result = parser.safeParse(parsedJson);
-    return result.success ? result.data : undefined;
-  } catch {
+    if (!result.success) {
+      warnings.push(`Optional file "${path}" failed schema validation and was ignored.`);
+      return undefined;
+    }
+    return result.data;
+  } catch (error) {
+    warnings.push(
+      `Optional file "${path}" could not be parsed as JSON and was ignored: ${error instanceof Error ? error.message : String(error)}`
+    );
     return undefined;
   }
 };
@@ -251,6 +259,7 @@ export const loadLegacyCollectionsArchive = async (params: {
   rawRelations: unknown;
   checksums: ArchiveChecksumsFile;
   mismatches: ChecksumMismatch[];
+  warnings?: string[];
   checkBytes: (path: string, bytes: Uint8Array) => Promise<void>;
   options: OpenArchiveOptions;
   createLoadError: (message: string) => Error;
@@ -260,6 +269,7 @@ export const loadLegacyCollectionsArchive = async (params: {
   collections: LoadedArchiveCollection[];
 }> => {
   const { source, checksums, mismatches, checkBytes, options, createLoadError } = params;
+  const warnings = params.warnings ?? [];
 
   const legacyManifest = LegacyCollectionsManifestSchema.parse(params.rawManifest);
   const legacyRelationsFile = LegacyCollectionsRelationsFileSchema.parse(params.rawRelations);
@@ -330,7 +340,14 @@ export const loadLegacyCollectionsArchive = async (params: {
       if (source.hasEntry(paths.sourceSchema)) {
         const sourceSchemaBytes = await source.readBytes(paths.sourceSchema);
         await checkBytes(paths.sourceSchema, sourceSchemaBytes);
-      } else if (checksums.entries[paths.sourceSchema]) {
+        try {
+          JSON.parse(decodeUtf8(sourceSchemaBytes));
+        } catch (error) {
+          warnings.push(
+            `Optional file "${paths.sourceSchema}" could not be parsed as JSON: ${error instanceof Error ? error.message : String(error)}`
+          );
+        }
+      } else if (Object.hasOwn(checksums.entries, paths.sourceSchema)) {
         const expected = checksums.entries[paths.sourceSchema];
         mismatches.push({
           path: paths.sourceSchema,
@@ -345,6 +362,7 @@ export const loadLegacyCollectionsArchive = async (params: {
         paths.layout,
         checksums,
         mismatches,
+        warnings,
         checkBytes,
         NormalizedLayoutFileSchema
       );
@@ -353,6 +371,7 @@ export const loadLegacyCollectionsArchive = async (params: {
         paths.views,
         checksums,
         mismatches,
+        warnings,
         checkBytes,
         NormalizedViewsFileSchema
       );
@@ -384,7 +403,9 @@ export const loadLegacyCollectionsArchive = async (params: {
           const artBytes = await source.readBytes(safeArtPath);
           await checkBytes(safeArtPath, artBytes);
         } else {
-          const expected = checksums.entries[safeArtPath];
+          const expected = Object.hasOwn(checksums.entries, safeArtPath)
+            ? checksums.entries[safeArtPath]
+            : undefined;
           mismatches.push({
             path: safeArtPath,
             reason: 'missing_file',

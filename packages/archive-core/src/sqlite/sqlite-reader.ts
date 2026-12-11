@@ -553,10 +553,74 @@ type SqliteSchemaCapabilities = {
  * - 正規化フィールド値と元生データを保持しつつ型付きソート・フィルター・リレーション照合を実行
  * - 旧プロトタイプ形式（`records.raw_json`）の透過読み取りにも対応
  */
+const DEFAULT_QUERY_TIMEOUT_MS = 5_000;
+const PROGRESS_HANDLER_STEP_OPS = 10_000;
+/**
+ * 同期実行中に時刻が進まない環境（Cloudflare Workers 等）でも
+ * 悪意ある SQLite クエリを確実に打ち切るための進捗コールバック上限回数。
+ * 20,000 × 10,000 VM ops = 最大 2億 VM 命令。
+ */
+const DEFAULT_QUERY_MAX_PROGRESS_TICKS = 20_000;
+const VIRTUAL_TABLE_SQL_RE = /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i;
+const FTS5_VIRTUAL_TABLE_SQL_RE = /^\s*CREATE\s+VIRTUAL\s+TABLE\b[\s\S]*\bUSING\s+fts5\b/i;
+const SCIENTIFIC_DECIMAL_LITERAL_RE = /^([+-])?(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
+
+const normalizeDecimalKey = (raw: string | number): string | null => {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) return null;
+    raw = String(raw);
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  const match = SCIENTIFIC_DECIMAL_LITERAL_RE.exec(trimmed);
+  if (!match) return null;
+  const sign = match[1];
+  const intPart = match[2] ?? '';
+  const fracPart = match[3] ?? match[4] ?? '';
+  const rawExp = match[5] !== undefined ? BigInt(match[5]) : 0n;
+  const allDigits = intPart + fracPart;
+  let firstNonZero = -1;
+  for (let i = 0; i < allDigits.length; i++) {
+    if (allDigits[i] !== '0') {
+      firstNonZero = i;
+      break;
+    }
+  }
+  if (firstNonZero === -1) return '0';
+  let lastNonZero = allDigits.length - 1;
+  while (lastNonZero > firstNonZero && allDigits[lastNonZero] === '0') {
+    lastNonZero--;
+  }
+  const sig = allDigits.slice(firstNonZero, lastNonZero + 1);
+  const exp = BigInt(intPart.length - 1 - firstNonZero) + rawExp;
+  return `${sign === '-' ? '-' : ''}${sig}e${exp.toString()}`;
+};
+
+/**
+ * 検索トークンを NFKC + 小文字へ正規化し、NFKC 未適用の旧アーカイブとも
+ * 互換性を保つための照合候補配列（重複除去済み）を生成する。
+ */
+const buildSearchTokenVariants = (rawToken: string): string[] => {
+  const norm = rawToken.normalize('NFKC');
+  const lowerNorm = norm.toLowerCase();
+  const variants: string[] = [lowerNorm];
+  const asciiLoweredNorm = norm.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  if (asciiLoweredNorm !== lowerNorm) {
+    variants.push(norm);
+  }
+  if (rawToken !== norm && rawToken.toLowerCase() !== lowerNorm) {
+    variants.push(rawToken);
+  }
+  return variants;
+};
+
 export class CollectionSqliteReader {
   readonly #sqlite3: Sqlite3Static;
   readonly #db: Database;
   readonly #caps: SqliteSchemaCapabilities;
+  readonly #queryTimeoutMs: number;
+  readonly #maxProgressTicks: number;
+  readonly #deadlineBox: { deadlineMs: number; ticks: number; maxTicks: number };
   #wasmPtr: WasmPointer | null;
   #closed = false;
 
@@ -564,12 +628,18 @@ export class CollectionSqliteReader {
     sqlite3: Sqlite3Static,
     db: Database,
     wasmPtr: WasmPointer,
-    caps: SqliteSchemaCapabilities
+    caps: SqliteSchemaCapabilities,
+    queryTimeoutMs: number,
+    maxProgressTicks: number,
+    deadlineBox: { deadlineMs: number; ticks: number; maxTicks: number }
   ) {
     this.#sqlite3 = sqlite3;
     this.#db = db;
     this.#wasmPtr = wasmPtr;
     this.#caps = caps;
+    this.#queryTimeoutMs = queryTimeoutMs;
+    this.#maxProgressTicks = maxProgressTicks;
+    this.#deadlineBox = deadlineBox;
   }
 
   static async open(
@@ -578,6 +648,10 @@ export class CollectionSqliteReader {
       overrideWasmBinary?: Uint8Array;
       allowLegacySchema?: boolean;
       synthesizedRecordIdFieldCodes?: readonly string[];
+      /** 単一クエリの打ち切り時間（ミリ秒、既定: 5000） */
+      queryTimeoutMs?: number;
+      /** 単一クエリの進捗コールバック上限回数（既定: 20000、各 10,000 VM ops） */
+      maxProgressTicks?: number;
     }
   ): Promise<CollectionSqliteReader> {
     if (!hasSqliteMagic(bytes)) {
@@ -587,8 +661,24 @@ export class CollectionSqliteReader {
     const sqlite3 = await loadSqlite3(options?.overrideWasmBinary);
     const db = new sqlite3.oo1.DB(':memory:', 'c');
     let wasmPtr: WasmPointer | null = null;
+    const queryTimeoutMs =
+      options?.queryTimeoutMs !== undefined && options.queryTimeoutMs > 0
+        ? options.queryTimeoutMs
+        : DEFAULT_QUERY_TIMEOUT_MS;
+    const maxProgressTicks =
+      options?.maxProgressTicks !== undefined && options.maxProgressTicks > 0
+        ? Math.floor(options.maxProgressTicks)
+        : DEFAULT_QUERY_MAX_PROGRESS_TICKS;
+    const deadlineBox = {
+      deadlineMs: Number.POSITIVE_INFINITY,
+      ticks: 0,
+      maxTicks: Number.POSITIVE_INFINITY,
+    };
+    let progressInstalled = false;
 
     try {
+      // デシリアライズ前に trusted_schema を無効化し、スキーマ読込時の不正オブジェクト悪用を遮断する
+      db.exec('PRAGMA trusted_schema = OFF');
       wasmPtr = sqlite3.wasm.allocFromTypedArray(bytes);
       const rc = sqlite3.capi.sqlite3_deserialize(
         db.pointer!,
@@ -601,6 +691,35 @@ export class CollectionSqliteReader {
       if (rc !== 0) {
         throw new MalformedSqliteError(`sqlite3_deserialize failed with code ${rc}`);
       }
+
+      // 信頼できない records.sqlite によるスキーマ悪用・DoS を多層で防御する
+      db.exec('PRAGMA trusted_schema = OFF');
+      db.exec('PRAGMA query_only = ON');
+      const { capi } = sqlite3;
+      const dbPtr = db.pointer!;
+      capi.sqlite3_limit(dbPtr, capi.SQLITE_LIMIT_EXPR_DEPTH, 200);
+      capi.sqlite3_limit(dbPtr, capi.SQLITE_LIMIT_COMPOUND_SELECT, 50);
+      capi.sqlite3_limit(dbPtr, capi.SQLITE_LIMIT_ATTACHED, 0);
+      capi.sqlite3_limit(dbPtr, capi.SQLITE_LIMIT_TRIGGER_DEPTH, 0);
+      capi.sqlite3_limit(dbPtr, capi.SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 10_000);
+      capi.sqlite3_limit(dbPtr, capi.SQLITE_LIMIT_VDBE_OP, 250_000);
+
+      capi.sqlite3_progress_handler(
+        dbPtr,
+        PROGRESS_HANDLER_STEP_OPS,
+        () => {
+          deadlineBox.ticks += 1;
+          return deadlineBox.ticks > deadlineBox.maxTicks ||
+            performance.now() > deadlineBox.deadlineMs
+            ? 1
+            : 0;
+        },
+        0
+      );
+      progressInstalled = true;
+      deadlineBox.ticks = 0;
+      deadlineBox.maxTicks = maxProgressTicks;
+      deadlineBox.deadlineMs = performance.now() + queryTimeoutMs;
 
       // PRAGMA application_id / user_version の整合性検証
       let applicationId = 0;
@@ -631,24 +750,33 @@ export class CollectionSqliteReader {
       }
 
       const requiredTables = new Set(['meta', 'records', 'field_values', 'attachments']);
-      const foundTables = new Set<string>();
+      const tableSqlByName = new Map<string, string>();
       db.exec({
-        sql: "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')",
+        sql: "SELECT name, sql FROM sqlite_master WHERE type = 'table'",
         rowMode: 'object',
         callback: (row: Record<string, unknown>) => {
           if (typeof row.name === 'string') {
-            foundTables.add(row.name);
+            tableSqlByName.set(row.name, typeof row.sql === 'string' ? row.sql : '');
           }
         },
       });
       for (const req of requiredTables) {
-        if (!foundTables.has(req)) {
+        const sql = tableSqlByName.get(req);
+        if (sql === undefined) {
           throw new MalformedSqliteError(`Required SQLite table "${req}" is missing.`);
         }
+        if (VIRTUAL_TABLE_SQL_RE.test(sql)) {
+          throw new MalformedSqliteError(
+            `Required SQLite table "${req}" cannot be a virtual table.`
+          );
+        }
       }
-      const hasFts = foundTables.has('records_fts');
-      const hasComments = foundTables.has('record_comments');
-      const hasHistory = foundTables.has('record_history');
+      const ftsSql = tableSqlByName.get('records_fts');
+      const hasFts = ftsSql !== undefined && FTS5_VIRTUAL_TABLE_SQL_RE.test(ftsSql);
+      const commentsSql = tableSqlByName.get('record_comments');
+      const hasComments = commentsSql !== undefined && !VIRTUAL_TABLE_SQL_RE.test(commentsSql);
+      const historySql = tableSqlByName.get('record_history');
+      const hasHistory = historySql !== undefined && !VIRTUAL_TABLE_SQL_RE.test(historySql);
 
       const allowLegacy = options?.allowLegacySchema === true;
 
@@ -756,24 +884,42 @@ export class CollectionSqliteReader {
           ? [...options.synthesizedRecordIdFieldCodes]
           : [];
 
-      return new CollectionSqliteReader(sqlite3, db, wasmPtr, {
-        hasFts,
-        isLegacyRecords: hasLegacyRawJson,
-        hasBodyColumns,
-        hasRecordEntityJson,
-        isLegacyAttachments,
-        hasAttachmentSourceFileId,
-        hasAttachmentExternalUrl,
-        hasComments,
-        hasCommentAuthorJson,
-        hasCommentVisibility,
-        hasCommentVisibilityDetail,
-        hasHistory,
-        hasHistoryActorJson,
-        needsLegacyIndexFallback,
-        synthesizedRecordIdFieldCodes,
-      });
+      deadlineBox.ticks = 0;
+      deadlineBox.maxTicks = Number.POSITIVE_INFINITY;
+      deadlineBox.deadlineMs = Number.POSITIVE_INFINITY;
+      return new CollectionSqliteReader(
+        sqlite3,
+        db,
+        wasmPtr,
+        {
+          hasFts,
+          isLegacyRecords: hasLegacyRawJson,
+          hasBodyColumns,
+          hasRecordEntityJson,
+          isLegacyAttachments,
+          hasAttachmentSourceFileId,
+          hasAttachmentExternalUrl,
+          hasComments,
+          hasCommentAuthorJson,
+          hasCommentVisibility,
+          hasCommentVisibilityDetail,
+          hasHistory,
+          hasHistoryActorJson,
+          needsLegacyIndexFallback,
+          synthesizedRecordIdFieldCodes,
+        },
+        queryTimeoutMs,
+        maxProgressTicks,
+        deadlineBox
+      );
     } catch (error) {
+      if (progressInstalled && db.pointer) {
+        try {
+          sqlite3.capi.sqlite3_progress_handler(db.pointer, 0, 0, 0);
+        } catch {
+          // ignore cleanup error
+        }
+      }
       try {
         db.close();
       } catch {
@@ -804,14 +950,23 @@ export class CollectionSqliteReader {
   #selectRows(sql: string, bind?: (string | number | null)[]): Record<string, unknown>[] {
     this.#assertOpen();
     const rows: Record<string, unknown>[] = [];
-    this.#db.exec({
-      sql,
-      ...(bind && bind.length > 0 ? { bind } : {}),
-      rowMode: 'object',
-      callback: (row: Record<string, unknown>) => {
-        rows.push(row);
-      },
-    });
+    this.#deadlineBox.ticks = 0;
+    this.#deadlineBox.maxTicks = this.#maxProgressTicks;
+    this.#deadlineBox.deadlineMs = performance.now() + this.#queryTimeoutMs;
+    try {
+      this.#db.exec({
+        sql,
+        ...(bind && bind.length > 0 ? { bind } : {}),
+        rowMode: 'object',
+        callback: (row: Record<string, unknown>) => {
+          rows.push(row);
+        },
+      });
+    } finally {
+      this.#deadlineBox.ticks = 0;
+      this.#deadlineBox.maxTicks = Number.POSITIVE_INFINITY;
+      this.#deadlineBox.deadlineMs = Number.POSITIVE_INFINITY;
+    }
     return rows;
   }
 
@@ -906,46 +1061,60 @@ export class CollectionSqliteReader {
     return rows.map((row) => this.#mapRecord(row));
   }
 
-  queryRecords(params: RecordQueryParams = {}): RecordQueryResult {
+  #buildSearchAndFilterQuery(params: Omit<RecordQueryParams, 'limit' | 'offset'>): {
+    whereSql: string;
+    bind: (string | number | null)[];
+    orderSql: string;
+    orderBind: (string | number | null)[];
+  } {
     const whereClauses: string[] = [];
     const bind: (string | number | null)[] = [];
 
-    // 1. 全文検索: 空白区切り AND 検索（records_fts があれば 3文字以上 FTS5 trigram / 1〜2文字 LIKE、無ければ本体テーブル LIKE フォールバック）
+    // 1. 全文検索: 空白区切り AND 検索（NFKC 正規化 + 旧アーカイブ互換の OR 照合）
     const rawSearch = params.search?.trim() ?? '';
     if (rawSearch.length > 0) {
       const tokens = rawSearch.split(/\s+/).filter((t) => t.length > 0);
-      for (const token of tokens) {
-        if (this.#caps.hasFts && countCodePoints(token) >= 3) {
-          whereClauses.push(
-            'r.record_id IN (SELECT record_id FROM records_fts WHERE records_fts MATCH ?)'
-          );
-          bind.push(escapeFts5Term(token));
-        } else if (this.#caps.hasFts) {
-          whereClauses.push(
-            "r.record_id IN (SELECT record_id FROM records_fts WHERE search_text LIKE ? ESCAPE '\\')"
-          );
-          bind.push(`%${escapeLikePattern(token)}%`);
-        } else if (this.#caps.isLegacyRecords) {
-          const pattern = `%${escapeLikePattern(token)}%`;
-          whereClauses.push("(r.record_id LIKE ? ESCAPE '\\' OR r.raw_json LIKE ? ESCAPE '\\')");
-          bind.push(pattern, pattern);
-        } else {
-          const pattern = `%${escapeLikePattern(token)}%`;
-          const clauses = ["r.record_id LIKE ? ESCAPE '\\'", "r.fields_json LIKE ? ESCAPE '\\'"];
-          const paramsForToken = [pattern, pattern];
-          if (this.#caps.hasBodyColumns) {
-            clauses.push("COALESCE(r.body, '') LIKE ? ESCAPE '\\'");
-            paramsForToken.push(pattern);
-          }
-          if (this.#caps.hasComments) {
-            clauses.push(
-              "EXISTS (SELECT 1 FROM record_comments c WHERE c.record_id = r.record_id AND c.body LIKE ? ESCAPE '\\')"
+      for (const rawToken of tokens) {
+        const variants = buildSearchTokenVariants(rawToken);
+        const variantClauses: string[] = [];
+        for (const token of variants) {
+          if (this.#caps.hasFts && countCodePoints(token) >= 3) {
+            variantClauses.push(
+              'r.record_id IN (SELECT record_id FROM records_fts WHERE records_fts MATCH ?)'
             );
-            paramsForToken.push(pattern);
+            bind.push(escapeFts5Term(token));
+          } else if (this.#caps.hasFts) {
+            variantClauses.push(
+              "r.record_id IN (SELECT record_id FROM records_fts WHERE search_text LIKE ? ESCAPE '\\')"
+            );
+            bind.push(`%${escapeLikePattern(token)}%`);
+          } else if (this.#caps.isLegacyRecords) {
+            const pattern = `%${escapeLikePattern(token)}%`;
+            variantClauses.push(
+              "(r.record_id LIKE ? ESCAPE '\\' OR r.raw_json LIKE ? ESCAPE '\\')"
+            );
+            bind.push(pattern, pattern);
+          } else {
+            const pattern = `%${escapeLikePattern(token)}%`;
+            const clauses = ["r.record_id LIKE ? ESCAPE '\\'", "r.fields_json LIKE ? ESCAPE '\\'"];
+            const paramsForToken = [pattern, pattern];
+            if (this.#caps.hasBodyColumns) {
+              clauses.push("COALESCE(r.body, '') LIKE ? ESCAPE '\\'");
+              paramsForToken.push(pattern);
+            }
+            if (this.#caps.hasComments) {
+              clauses.push(
+                "EXISTS (SELECT 1 FROM record_comments c WHERE c.record_id = r.record_id AND c.body LIKE ? ESCAPE '\\')"
+              );
+              paramsForToken.push(pattern);
+            }
+            variantClauses.push(`(${clauses.join(' OR ')})`);
+            bind.push(...paramsForToken);
           }
-          whereClauses.push(`(${clauses.join(' OR ')})`);
-          bind.push(...paramsForToken);
         }
+        whereClauses.push(
+          variantClauses.length === 1 ? variantClauses[0]! : `(${variantClauses.join(' OR ')})`
+        );
       }
     }
 
@@ -1107,9 +1276,6 @@ export class CollectionSqliteReader {
 
     const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
 
-    const countRows = this.#selectRows(`SELECT COUNT(*) AS cnt FROM records r ${whereSql}`, bind);
-    const total = Number(countRows[0]?.cnt ?? 0);
-
     // 3. ソート構築
     const sortDir = params.sort?.direction === 'asc' ? 'ASC' : 'DESC';
     const orderBind: (string | number | null)[] = [];
@@ -1148,6 +1314,15 @@ export class CollectionSqliteReader {
       }
     }
 
+    return { whereSql, bind, orderSql, orderBind };
+  }
+
+  queryRecords(params: RecordQueryParams = {}): RecordQueryResult {
+    const { whereSql, bind, orderSql, orderBind } = this.#buildSearchAndFilterQuery(params);
+
+    const countRows = this.#selectRows(`SELECT COUNT(*) AS cnt FROM records r ${whereSql}`, bind);
+    const total = Number(countRows[0]?.cnt ?? 0);
+
     const limit = Math.max(1, Math.min(params.limit ?? 50, 10_000));
     const offset = Math.max(0, params.offset ?? 0);
 
@@ -1167,23 +1342,20 @@ export class CollectionSqliteReader {
   }
 
   /**
-   * 検索・フィルター・ソート条件に一致する全レコードをページングで取りこぼしなく取得する（CSV/JSON再出力用）。
+   * 検索・フィルター・ソート条件に一致する全レコードを単一クエリで取りこぼしなく取得する（CSV/JSON再出力用）。
    */
   queryAllMatchingRecords(
     params: Omit<RecordQueryParams, 'limit' | 'offset'> = {}
   ): StoredRecord[] {
-    const batchSize = 5_000;
-    const all: StoredRecord[] = [];
-    let offset = 0;
-    for (;;) {
-      const page = this.queryRecords({ ...params, limit: batchSize, offset });
-      all.push(...page.records);
-      if (all.length >= page.total || page.records.length < batchSize) {
-        break;
-      }
-      offset += page.records.length;
-    }
-    return all;
+    const { whereSql, bind, orderSql, orderBind } = this.#buildSearchAndFilterQuery(params);
+    const rows = this.#selectRows(
+      `SELECT ${this.#recordColumns(true)}
+       FROM records r
+       ${whereSql}
+       ORDER BY ${orderSql}`,
+      [...bind, ...orderBind]
+    );
+    return rows.map((row) => this.#mapRecord(row));
   }
 
   #applySystemIdFilter(
@@ -1287,15 +1459,38 @@ export class CollectionSqliteReader {
     const subtableBind = options?.subtableCode !== undefined ? [options.subtableCode] : [];
     let matched: string[];
     if (options?.numeric) {
+      const targetDecimalKey = normalizeDecimalKey(value);
       const parsedNum =
         typeof value === 'number' ? value : value.trim() === '' ? Number.NaN : Number(value.trim());
-      if (Number.isFinite(parsedNum)) {
+      if (Number.isFinite(parsedNum) && targetDecimalKey !== null) {
+        const numStr = String(parsedNum);
         const rows = this.#selectRows(
-          `SELECT DISTINCT record_id FROM field_values
-           WHERE field_code = ? AND num_value = CAST(? AS REAL) ${subtableClause}`,
-          [fieldCode, String(parsedNum), ...subtableBind]
+          `SELECT DISTINCT record_id, num_value, text_value FROM field_values
+           WHERE field_code = ?
+             AND (
+               num_value = CAST(? AS REAL)
+               OR (
+                 num_value IS NULL
+                 AND text_value IS NOT NULL
+                 AND trim(text_value, ' \t\r\n') GLOB '*[0-9]*'
+                 AND trim(text_value, ' \t\r\n') NOT GLOB '*[^0-9.eE+-]*'
+                 AND CAST(trim(text_value, ' \t\r\n') AS REAL) = CAST(? AS REAL)
+               )
+             ) ${subtableClause}`,
+          [fieldCode, numStr, numStr, ...subtableBind]
         );
-        matched = rows.map((r) => String(r.record_id));
+        const matchedSet = new Set<string>();
+        for (const r of rows) {
+          if (r.num_value !== null && r.num_value !== undefined) {
+            matchedSet.add(String(r.record_id));
+          } else if (
+            typeof r.text_value === 'string' &&
+            normalizeDecimalKey(r.text_value) === targetDecimalKey
+          ) {
+            matchedSet.add(String(r.record_id));
+          }
+        }
+        matched = [...matchedSet];
       } else if (parsedNum === Number.POSITIVE_INFINITY || parsedNum === Number.NEGATIVE_INFINITY) {
         // IEEE 754 倍精度を超過する数値（例: 1e309 / 10e308）は num_value が NULL または ±Inf として格納されるため双方を候補取得する
         const rows = this.#selectRows(
@@ -1394,6 +1589,13 @@ export class CollectionSqliteReader {
     if (this.#closed) return;
     this.#closed = true;
     try {
+      if (this.#db.pointer) {
+        try {
+          this.#sqlite3.capi.sqlite3_progress_handler(this.#db.pointer, 0, 0, 0);
+        } catch {
+          // ignore cleanup error
+        }
+      }
       this.#db.close();
     } finally {
       if (this.#wasmPtr !== null) {

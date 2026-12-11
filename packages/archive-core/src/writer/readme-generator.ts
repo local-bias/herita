@@ -11,6 +11,12 @@ const formatAccessScopeLabel = (scope: CollectionAccessScope): string => {
   }
 };
 
+const escapeMdTableCell = (value: string | number): string =>
+  String(value)
+    .replace(/\\/g, '\\\\')
+    .replace(/\|/g, '\\|')
+    .replace(/\r\n|\r|\n/g, ' ');
+
 export const generateArchiveReadme = (manifest: ArchiveManifest): string => {
   const executedBySuffix = manifest.source.executedBy.code
     ? `${manifest.source.executedBy.code} / ${manifest.source.executedBy.id}`
@@ -39,7 +45,7 @@ export const generateArchiveReadme = (manifest: ArchiveManifest): string => {
 
   for (const col of manifest.collections) {
     lines.push(
-      `| ${col.archiveCollectionId} | ${col.sourceCollectionId} | ${col.name} | ${formatAccessScopeLabel(col.accessScope)} | ${col.exportedRecordCount} | ${col.attachmentSavedCount}/${col.attachmentCount} | ${col.status} |`
+      `| ${escapeMdTableCell(col.archiveCollectionId)} | ${escapeMdTableCell(col.sourceCollectionId)} | ${escapeMdTableCell(col.name)} | ${escapeMdTableCell(formatAccessScopeLabel(col.accessScope))} | ${col.exportedRecordCount} | ${col.attachmentSavedCount}/${col.attachmentCount} | ${escapeMdTableCell(col.status)} |`
     );
   }
 

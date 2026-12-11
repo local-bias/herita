@@ -325,7 +325,10 @@ const pushStringValue = (ctx: FieldValueContext, value: string): void => {
   const textValue = isHtmlRichText ? stripHtmlForSearch(value) : value;
   pushRow(ctx, {
     textValue,
-    numValue: NUMERIC_FIELD_TYPES.has(ctx.valueType) ? parseFiniteNumber(value) : null,
+    numValue:
+      NUMERIC_FIELD_TYPES.has(ctx.valueType) || ctx.valueType === 'reference'
+        ? parseFiniteNumber(value)
+        : null,
     dateValue,
     rawValueJson: isHtmlRichText ? JSON.stringify(value) : null,
   });
@@ -580,7 +583,7 @@ export const extractRecordForSqlite = (
     fieldValues,
     comments,
     history,
-    searchText: searchParts.join(' '),
+    searchText: searchParts.join(' ').normalize('NFKC').toLowerCase(),
     invalidTemporalValueCount: stats.invalidTemporalValueCount,
   };
 };

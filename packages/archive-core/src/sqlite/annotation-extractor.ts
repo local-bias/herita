@@ -46,12 +46,35 @@ const KNOWN_BODY_FORMATS = new Set<string>(RECORD_BODY_FORMATS);
 export const resolveBodyFormat = (format: string | null | undefined): RecordBodyFormat =>
   format && KNOWN_BODY_FORMATS.has(format) ? (format as RecordBodyFormat) : 'text';
 
-export const stripHtmlForSearch = (html: string): string =>
-  html
-    .replace(/<[^>]*>/g, ' ')
+/**
+ * HTML タグを線形時間 O(N) で除去する（未閉鎖の `<` が大量に並んでもバックトラックしない）。
+ */
+export const stripHtmlForSearch = (html: string): string => {
+  const out: string[] = [];
+  let i = 0;
+  while (i < html.length) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) {
+      out.push(html.slice(i));
+      break;
+    }
+    if (lt > i) {
+      out.push(html.slice(i, lt));
+    }
+    const gt = html.indexOf('>', lt + 1);
+    if (gt === -1) {
+      out.push(html.slice(lt));
+      break;
+    }
+    out.push(' ');
+    i = gt + 1;
+  }
+  return out
+    .join('')
     .replace(/&nbsp;/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+};
 
 const JSON_AST_STRUCTURAL_KEYS = new Set([
   'type',

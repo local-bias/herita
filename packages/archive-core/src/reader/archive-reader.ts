@@ -1,6 +1,7 @@
 import {
   ARCHIVE_FORMAT_ID,
   ARCHIVE_ROOT_FILES,
+  type ArchiveChecksumEntry,
   type ArchiveChecksumsFile,
   ArchiveChecksumsFileSchema,
   type ArchiveCollectionManifestEntry,
@@ -58,12 +59,20 @@ export class ArchiveIntegrityError extends Error {
 
 export type ChecksumMismatch = {
   path: string;
-  reason: 'sha256_mismatch' | 'size_mismatch' | 'missing_file';
+  reason: 'sha256_mismatch' | 'size_mismatch' | 'missing_file' | 'unreadable';
   expectedSha256?: string;
   actualSha256?: string;
   expectedBytes?: number;
   actualBytes?: number;
+  errorMessage?: string;
 };
+
+/** `checksums.entries` をプロトタイプチェーンを参照せず安全に引く。 */
+const getChecksumEntry = (
+  checksums: ArchiveChecksumsFile,
+  path: string
+): ArchiveChecksumEntry | undefined =>
+  Object.hasOwn(checksums.entries, path) ? checksums.entries[path] : undefined;
 
 export type ArchiveVerificationStatus = 'valid' | 'tampered' | 'incomplete';
 
@@ -183,7 +192,7 @@ const classifyUntrackedPaths = (
   const unlistedPaths: string[] = [];
   const signaturePaths: string[] = [];
   for (const p of source.listPaths()) {
-    if (p === ARCHIVE_ROOT_FILES.checksums || checksums.entries[p]) continue;
+    if (p === ARCHIVE_ROOT_FILES.checksums || getChecksumEntry(checksums, p)) continue;
     const entryInfo = source.getEntryInfo(p);
     if (
       isReservedSignaturePath(p) &&
@@ -257,11 +266,12 @@ const readAndVerifyOptionalParsedJson = async <T>(
   path: string,
   checksums: ArchiveChecksumsFile,
   mismatches: ChecksumMismatch[],
+  warnings: string[],
   checkBytes: (path: string, bytes: Uint8Array) => Promise<void>,
   parser: { safeParse: (input: unknown) => { success: true; data: T } | { success: false } }
 ): Promise<T | undefined> => {
   if (!source.hasEntry(path)) {
-    const expected = checksums.entries[path];
+    const expected = getChecksumEntry(checksums, path);
     if (expected) {
       mismatches.push({
         path,
@@ -277,8 +287,15 @@ const readAndVerifyOptionalParsedJson = async <T>(
   try {
     const parsedJson: unknown = JSON.parse(decodeUtf8(rawBytes));
     const result = parser.safeParse(parsedJson);
-    return result.success ? result.data : undefined;
-  } catch {
+    if (!result.success) {
+      warnings.push(`Optional file "${path}" failed schema validation and was ignored.`);
+      return undefined;
+    }
+    return result.data;
+  } catch (error) {
+    warnings.push(
+      `Optional file "${path}" could not be parsed as JSON and was ignored: ${error instanceof Error ? error.message : String(error)}`
+    );
     return undefined;
   }
 };
@@ -288,7 +305,7 @@ const verifyBytesAgainstChecksums = async (
   path: string,
   bytes: Uint8Array
 ): Promise<ChecksumMismatch | null> => {
-  const expected = checksums.entries[path];
+  const expected = getChecksumEntry(checksums, path);
   if (!expected) {
     return null;
   }
@@ -326,6 +343,8 @@ export class OpenedArchive {
   readonly relations: readonly ArchiveRelation[];
   readonly checksums: ArchiveChecksumsFile;
   readonly startupVerification: ArchiveVerificationReport;
+  /** 読み込み時に発生した非致命的警告（壊れた任意ファイル layout.json / views.json / source-schema.json 等） */
+  readonly warnings: readonly string[];
   readonly #collections = new Map<string, LoadedArchiveCollection>();
   readonly #collectionOrder: string[];
   readonly #requiredPaths: readonly string[];
@@ -338,6 +357,7 @@ export class OpenedArchive {
     relations: readonly ArchiveRelation[];
     checksums: ArchiveChecksumsFile;
     startupVerification: ArchiveVerificationReport;
+    warnings: readonly string[];
     collections: LoadedArchiveCollection[];
     requiredPaths: readonly string[];
   }) {
@@ -347,6 +367,7 @@ export class OpenedArchive {
     this.relations = params.relations;
     this.checksums = params.checksums;
     this.startupVerification = params.startupVerification;
+    this.warnings = params.warnings;
     this.#collectionOrder = params.collections.map((c) => c.manifest.archiveCollectionId);
     this.#requiredPaths = params.requiredPaths;
     for (const col of params.collections) {
@@ -387,11 +408,12 @@ export class OpenedArchive {
         : 'v1';
 
     const mismatches: ChecksumMismatch[] = [];
+    const loadWarnings: string[] = [];
     let verifiedCount = 0;
     const verifiedPaths = new Set<string>();
 
     const checkBytes = async (path: string, bytes: Uint8Array) => {
-      if (!checksums.entries[path] || verifiedPaths.has(path)) return;
+      if (!getChecksumEntry(checksums, path) || verifiedPaths.has(path)) return;
       verifiedPaths.add(path);
       const mismatch = await verifyBytesAgainstChecksums(checksums, path, bytes);
       if (mismatch) {
@@ -407,8 +429,8 @@ export class OpenedArchive {
     if (source.hasEntry(ARCHIVE_ROOT_FILES.readme)) {
       const readmeBytes = await source.readBytes(ARCHIVE_ROOT_FILES.readme);
       await checkBytes(ARCHIVE_ROOT_FILES.readme, readmeBytes);
-    } else if (checksums.entries[ARCHIVE_ROOT_FILES.readme]) {
-      const expected = checksums.entries[ARCHIVE_ROOT_FILES.readme];
+    } else if (getChecksumEntry(checksums, ARCHIVE_ROOT_FILES.readme)) {
+      const expected = getChecksumEntry(checksums, ARCHIVE_ROOT_FILES.readme);
       mismatches.push({
         path: ARCHIVE_ROOT_FILES.readme,
         reason: 'missing_file',
@@ -428,6 +450,7 @@ export class OpenedArchive {
         rawRelations: relationsEntry.data,
         checksums,
         mismatches,
+        warnings: loadWarnings,
         checkBytes,
         options,
         createLoadError: (msg) => new ArchiveLoadError(msg),
@@ -442,6 +465,7 @@ export class OpenedArchive {
         rawRelations: relationsEntry.data,
         checksums,
         mismatches,
+        warnings: loadWarnings,
         checkBytes,
         options,
         createLoadError: (msg) => new ArchiveLoadError(msg),
@@ -478,8 +502,15 @@ export class OpenedArchive {
           if (source.hasEntry(paths.sourceSchema)) {
             const sourceSchemaBytes = await source.readBytes(paths.sourceSchema);
             await checkBytes(paths.sourceSchema, sourceSchemaBytes);
-          } else if (checksums.entries[paths.sourceSchema]) {
-            const expected = checksums.entries[paths.sourceSchema];
+            try {
+              JSON.parse(decodeUtf8(sourceSchemaBytes));
+            } catch (error) {
+              loadWarnings.push(
+                `Optional file "${paths.sourceSchema}" could not be parsed as JSON: ${error instanceof Error ? error.message : String(error)}`
+              );
+            }
+          } else if (getChecksumEntry(checksums, paths.sourceSchema)) {
+            const expected = getChecksumEntry(checksums, paths.sourceSchema);
             mismatches.push({
               path: paths.sourceSchema,
               reason: 'missing_file',
@@ -493,6 +524,7 @@ export class OpenedArchive {
             paths.layout,
             checksums,
             mismatches,
+            loadWarnings,
             checkBytes,
             NormalizedLayoutFileSchema
           );
@@ -501,6 +533,7 @@ export class OpenedArchive {
             paths.views,
             checksums,
             mismatches,
+            loadWarnings,
             checkBytes,
             NormalizedViewsFileSchema
           );
@@ -519,7 +552,7 @@ export class OpenedArchive {
               const artBytes = await source.readBytes(safeArtPath);
               await checkBytes(safeArtPath, artBytes);
             } else {
-              const expected = checksums.entries[safeArtPath];
+              const expected = getChecksumEntry(checksums, safeArtPath);
               mismatches.push({
                 path: safeArtPath,
                 reason: 'missing_file',
@@ -597,6 +630,7 @@ export class OpenedArchive {
       relations,
       checksums,
       startupVerification,
+      warnings: loadWarnings,
       collections: loadedCollections,
       requiredPaths,
     });
@@ -663,7 +697,7 @@ export class OpenedArchive {
     const bytes = await this.source.readBytes(safeAttachmentPath);
     const actualSha256 = await sha256Hex(bytes);
 
-    const checksumEntry = this.checksums.entries[safeAttachmentPath];
+    const checksumEntry = getChecksumEntry(this.checksums, safeAttachmentPath);
     const expectedSha256 = checksumEntry?.sha256 ?? attachment.sha256 ?? null;
 
     let verified = true;
@@ -707,7 +741,9 @@ export class OpenedArchive {
     if (!collection) {
       throw new ArchiveLoadError(`Unknown archiveCollectionId: ${archiveCollectionId}`);
     }
-    const artifactPath = collection.artifacts[artifactKey];
+    const artifactPath = Object.hasOwn(collection.artifacts, artifactKey)
+      ? collection.artifacts[artifactKey]
+      : undefined;
     if (!artifactPath) {
       throw new ArchiveLoadError(
         `Artifact "${artifactKey}" is not registered for collection ${archiveCollectionId}.`
@@ -727,7 +763,7 @@ export class OpenedArchive {
 
     const bytes = await this.source.readBytes(safePath);
     const actualSha256 = await sha256Hex(bytes);
-    const checksumEntry = this.checksums.entries[safePath];
+    const checksumEntry = getChecksumEntry(this.checksums, safePath);
     const expectedSha256 = checksumEntry?.sha256 ?? null;
 
     let verified = true;
@@ -780,7 +816,7 @@ export class OpenedArchive {
       options?.onProgress?.({ done: i, total: trackedPaths.length, currentPath: path });
 
       if (!this.source.hasEntry(path)) {
-        const expected = this.checksums.entries[path];
+        const expected = getChecksumEntry(this.checksums, path);
         mismatches.push({
           path,
           reason: 'missing_file',
@@ -790,7 +826,32 @@ export class OpenedArchive {
         continue;
       }
 
-      const bytes = await this.source.readBytes(path);
+      let bytes: Uint8Array;
+      try {
+        bytes = await this.source.readBytes(path);
+      } catch (error) {
+        if (options?.signal?.aborted) {
+          throw new DOMException('Verification aborted', 'AbortError');
+        }
+        if (
+          (error instanceof DOMException || error instanceof Error) &&
+          error.name === 'AbortError'
+        ) {
+          throw error;
+        }
+        if (this.#closed) {
+          throw new Error('Archive is already closed.');
+        }
+        const expected = getChecksumEntry(this.checksums, path);
+        mismatches.push({
+          path,
+          reason: 'unreadable',
+          expectedSha256: expected?.sha256,
+          expectedBytes: expected?.bytes,
+          errorMessage: error instanceof Error ? error.message : String(error),
+        });
+        continue;
+      }
       if (options?.signal?.aborted) {
         throw new DOMException('Verification aborted', 'AbortError');
       }
@@ -901,7 +962,7 @@ export const verifyArchiveSource = async (
     options?.onProgress?.({ done: i, total: trackedPaths.length, currentPath: path });
 
     if (!source.hasEntry(path)) {
-      const expected = checksums.entries[path];
+      const expected = getChecksumEntry(checksums, path);
       mismatches.push({
         path,
         reason: 'missing_file',
@@ -911,7 +972,29 @@ export const verifyArchiveSource = async (
       continue;
     }
 
-    const bytes = await source.readBytes(path);
+    let bytes: Uint8Array;
+    try {
+      bytes = await source.readBytes(path);
+    } catch (error) {
+      if (options?.signal?.aborted) {
+        throw new DOMException('Verification aborted', 'AbortError');
+      }
+      if (
+        (error instanceof DOMException || error instanceof Error) &&
+        error.name === 'AbortError'
+      ) {
+        throw error;
+      }
+      const expected = getChecksumEntry(checksums, path);
+      mismatches.push({
+        path,
+        reason: 'unreadable',
+        expectedSha256: expected?.sha256,
+        expectedBytes: expected?.bytes,
+        errorMessage: error instanceof Error ? error.message : String(error),
+      });
+      continue;
+    }
     if (options?.signal?.aborted) {
       throw new DOMException('Verification aborted', 'AbortError');
     }

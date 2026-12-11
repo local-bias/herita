@@ -2,6 +2,7 @@ export * from './adapters/kintone.ts';
 export * from './crypto/checksum.ts';
 export * from './exporter/re-exporter.ts';
 export * from './reader/archive-reader.ts';
+export * from './security/attachment-safety.ts';
 export * from './source/archive-source.ts';
 export * from './sqlite/field-extractor.ts';
 export * from './sqlite/sqlite-builder.ts';

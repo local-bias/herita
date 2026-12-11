@@ -10,8 +10,12 @@ import {
 import { describe, expect, it } from 'vitest';
 import {
   type ArchiveCollectionBuildInput,
+  ArchiveLoadError,
+  type ArchiveSource,
+  ArchiveWriteError,
   buildArchiveBundle,
   buildRecordsSqlite,
+  CollectionSqliteReader,
   convertKintoneCommentsToCanonical,
   convertKintoneFormFieldsToNormalized,
   convertKintoneRecordToCanonical,
@@ -21,11 +25,14 @@ import {
   encodeUtf8,
   exportRecordsToCsv,
   exportRecordsToJson,
+  loadSqlite3,
+  MalformedSqliteError,
   MemoryArchiveSource,
   mapKintoneFieldType,
   migrateArchive,
   openArchive,
   parseKintoneFilterToRelationFilter,
+  type StoredRecord,
   sha256Hex,
   verifyArchiveSource,
   ZipArchiveSource,
@@ -1870,6 +1877,407 @@ describe('v1.1.0 format extensions (ranges, edge meta, body attachments, externa
       ).rejects.toMatchObject({ name: 'AbortError' });
     } finally {
       await opened.closeAsync();
+    }
+  });
+
+  it('hardens verification, optional JSON warnings, SQLite VIEW DoS, CSV formulas, NFKC search, and builder validation', async () => {
+    const built = await buildArchiveBundle({
+      archiveId: 'herita-review-hardening',
+      generator: { name: 'test', version: '1.1.0' },
+      createdAt: '2026-06-01T10:00:00.000Z',
+      source: {
+        system: 'generic',
+        sourceSystemId: 'example',
+        origin: 'https://example.invalid',
+        namespace: null,
+        executedBy: { id: 'u1', name: 'Tester' },
+      },
+      rootArchiveCollectionId: 'c001',
+      collections: [
+        {
+          archiveCollectionId: 'c001',
+          sourceCollectionId: 'col1',
+          name: 'テスト|コレクション',
+          isRoot: true,
+          accessScope: 'full',
+          includeAttachments: false,
+          normalizedSchema: {
+            formatVersion: ARCHIVE_FORMAT_VERSION,
+            archiveCollectionId: 'c001',
+            sourceSystem: 'generic',
+            sourceSystemId: 'example',
+            sourceCollectionId: 'col1',
+            namespace: null,
+            name: 'テスト|コレクション',
+            revision: '1',
+            fields: [
+              { code: 'id_col', label: 'ID', type: 'record_id' },
+              { code: 'title', label: '=件名', type: 'text' },
+              { code: 'owner', label: '担当者', type: 'user' },
+            ],
+          },
+          sourceSchema: { ok: true },
+          layout: {
+            formatVersion: ARCHIVE_FORMAT_VERSION,
+            archiveCollectionId: 'c001',
+            sections: [{ kind: 'row', fieldCodes: ['title'] }],
+          },
+          records: [
+            {
+              recordId: '1',
+              fields: {
+                id_col: null,
+                title: '=SUM(A1:A2) ＡＢＣ カ\u3099',
+                owner: [{ id: 'u-fallback', name: '' }],
+              },
+            },
+          ],
+        },
+      ],
+      relations: [],
+    });
+
+    // 既定 timezone が UTC に固定され、README のテーブルで | がエスケープされること
+    expect(built.manifest.timezone).toBe('UTC');
+    expect(new TextDecoder().decode(built.entries.get('README.md')!)).toContain(
+      'テスト\\|コレクション'
+    );
+
+    // 1. Object.hasOwn: ルートに "constructor" を置いても未登録ファイルとして検出されること
+    const protoEntries: Record<string, Uint8Array> = Object.fromEntries(built.entries.entries());
+    Object.defineProperty(protoEntries, 'constructor', {
+      value: encodeUtf8('evil'),
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    const protoReport = await verifyArchiveSource(
+      new MemoryArchiveSource(protoEntries, 'proto-test')
+    );
+    expect(protoReport.status).toBe('incomplete');
+    expect(protoReport.unlistedPaths).toContain('constructor');
+
+    // 2. unreadable エントリで verifyArchiveSource / verifyAllEntries が例外停止せず reason:'unreadable' で継続すること
+    const baseMem = new MemoryArchiveSource(
+      Object.fromEntries(built.entries.entries()),
+      'unreadable-test'
+    );
+    const failingSource: ArchiveSource = {
+      kind: baseMem.kind,
+      label: baseMem.label,
+      listPaths: () => baseMem.listPaths(),
+      hasEntry: (p) => baseMem.hasEntry(p),
+      getEntryInfo: (p) => baseMem.getEntryInfo(p),
+      readBytes: async (p) => {
+        if (p === 'README.md') {
+          throw new Error('simulated 512 MiB limit exceeded');
+        }
+        return baseMem.readBytes(p);
+      },
+    };
+    const unreadableReport = await verifyArchiveSource(failingSource);
+    expect(unreadableReport.status).toBe('tampered');
+    expect(unreadableReport.mismatches).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          path: 'README.md',
+          reason: 'unreadable',
+          errorMessage: expect.stringContaining('512 MiB'),
+        }),
+      ])
+    );
+    expect(unreadableReport.verifiedCount).toBeGreaterThan(0);
+
+    // 3. 壊れた layout.json / source-schema.json は warnings に記録され、migrateArchive は既定で拒否すること
+    const brokenOptEntries = Object.fromEntries(built.entries.entries());
+    const badLayoutBytes = encodeUtf8('{invalid-layout-json');
+    brokenOptEntries['collections/c001/layout.json'] = badLayoutBytes;
+    const csObj = JSON.parse(new TextDecoder().decode(brokenOptEntries['checksums.json']!)) as {
+      formatVersion: string;
+      algorithm: 'SHA-256';
+      entries: Record<string, { sha256: string; bytes: number }>;
+    };
+    csObj.entries['collections/c001/layout.json'] = {
+      sha256: await sha256Hex(badLayoutBytes),
+      bytes: badLayoutBytes.byteLength,
+    };
+    brokenOptEntries['checksums.json'] = encodeJson(csObj);
+    const brokenOptSource = new MemoryArchiveSource(brokenOptEntries, 'broken-opt');
+    const openedBrokenOpt = await openArchive(brokenOptSource);
+    try {
+      expect(openedBrokenOpt.warnings.some((w) => w.includes('layout.json'))).toBe(true);
+    } finally {
+      await openedBrokenOpt.closeAsync();
+    }
+    await expect(migrateArchive(brokenOptSource)).rejects.toThrow(ArchiveLoadError);
+    const forcedMigrate = await migrateArchive(brokenOptSource, { allowTampered: true });
+    expect(
+      forcedMigrate.bundle.manifest.collections[0]?.warnings.some((w) => w.includes('layout.json'))
+    ).toBe(true);
+
+    // 4. NFKC 全文検索（全角→半角、NFD→NFC、1-2文字 LIKE）および CSV 数式無害化・null/空名フォールバック
+    const opened = await openArchive(
+      new MemoryArchiveSource(Object.fromEntries(built.entries.entries()), 'nfkc-csv')
+    );
+    try {
+      const col = opened.getCollection('c001')!;
+      expect(col.reader.queryRecords({ search: 'abc' }).total).toBe(1);
+      expect(col.reader.queryRecords({ search: 'ab' }).total).toBe(1);
+      expect(col.reader.queryRecords({ search: 'ガ' }).total).toBe(1);
+      expect(col.reader.queryRecords({ search: 'ＡＢＣ' }).total).toBe(1);
+
+      const recs = col.reader.queryAllMatchingRecords();
+      const safeCsv = exportRecordsToCsv(recs, col.schema.fields, { includeBom: false });
+      expect(safeCsv).toContain("'=件名 (title)");
+      expect(safeCsv).toContain("'=SUM(A1:A2)");
+      expect(safeCsv).toContain(',1,'); // record_id null -> '1' (not "null")
+      expect(safeCsv).toContain(',u-fallback'); // empty user name -> id fallback
+
+      const rawCsv = exportRecordsToCsv(recs, col.schema.fields, {
+        includeBom: false,
+        sanitizeFormulas: false,
+      });
+      expect(rawCsv).toContain('=件名 (title)');
+      expect(rawCsv).not.toContain("'=SUM(A1:A2)");
+    } finally {
+      await opened.closeAsync();
+    }
+
+    // 5. 信頼できない records.sqlite（records を再帰 CTE VIEW にした DB）を拒否すること
+    const sqlite3 = await loadSqlite3();
+    const evilDb = new sqlite3.oo1.DB(':memory:', 'c');
+    let evilBytes: Uint8Array;
+    try {
+      evilDb.exec(`
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE field_values (id INTEGER PRIMARY KEY, record_id TEXT, field_code TEXT, subtable_code TEXT, row_id TEXT, value_type TEXT, text_value TEXT, num_value REAL, date_value TEXT, raw_value_json TEXT);
+        CREATE TABLE attachments (attachment_id TEXT PRIMARY KEY, record_id TEXT, owner_kind TEXT, owner_id TEXT, field_code TEXT, subtable_code TEXT, row_id TEXT, source_file_id TEXT, original_name TEXT, archive_path TEXT, mime_type TEXT, size_bytes INTEGER, sha256 TEXT, status TEXT, error_message TEXT, external_url TEXT);
+        CREATE TABLE record_comments (record_id TEXT, comment_id TEXT);
+        CREATE TABLE record_history (record_id TEXT, event_id TEXT);
+        CREATE VIEW records AS WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 1000000) SELECT CAST(x AS TEXT) AS record_id, '{}' AS fields_json, NULL AS body_format, NULL AS body FROM cnt;
+      `);
+      evilBytes = sqlite3.capi.sqlite3_js_db_export(evilDb);
+    } finally {
+      evilDb.close();
+    }
+    await expect(CollectionSqliteReader.open(evilBytes)).rejects.toThrow(MalformedSqliteError);
+
+    // 6. ビルダーの入力検証（空 recordId・重複 recordId・NaN）が ArchiveWriteError に統一されていること
+    const baseParams = {
+      archiveId: 'herita-invalid-input',
+      generator: { name: 'test', version: '1.1.0' },
+      source: {
+        system: 'generic',
+        sourceSystemId: 'example',
+        origin: 'https://example.invalid',
+        namespace: null,
+        executedBy: { id: 'u1', name: 'Tester' },
+      },
+      relations: [],
+    };
+    const makeCol = (records: Array<{ recordId: string; fields: Record<string, unknown> }>) => [
+      {
+        archiveCollectionId: 'c001',
+        sourceCollectionId: 'col1',
+        name: 'Col',
+        accessScope: 'full' as const,
+        includeAttachments: false,
+        normalizedSchema: {
+          formatVersion: ARCHIVE_FORMAT_VERSION,
+          archiveCollectionId: 'c001',
+          sourceSystem: 'generic',
+          sourceSystemId: 'example',
+          sourceCollectionId: 'col1',
+          namespace: null,
+          name: 'Col',
+          revision: '1',
+          fields: [{ code: 'n', label: 'N', type: 'number' as const }],
+        },
+        records: records as ArchiveCollectionBuildInput['records'],
+      },
+    ];
+    await expect(
+      buildArchiveBundle({ ...baseParams, collections: makeCol([{ recordId: '  ', fields: {} }]) })
+    ).rejects.toThrow(ArchiveWriteError);
+    await expect(
+      buildArchiveBundle({
+        ...baseParams,
+        collections: makeCol([
+          { recordId: '1', fields: {} },
+          { recordId: '1', fields: {} },
+        ]),
+      })
+    ).rejects.toThrow(ArchiveWriteError);
+    await expect(
+      buildArchiveBundle({
+        ...baseParams,
+        collections: makeCol([{ recordId: '1', fields: { n: Number.NaN } }]),
+      })
+    ).rejects.toThrow(ArchiveWriteError);
+
+    // 重複 archiveCollectionId も ArchiveWriteError で拒否される
+    await expect(
+      buildArchiveBundle({
+        ...baseParams,
+        collections: [
+          ...makeCol([{ recordId: '1', fields: { n: 1 } }]),
+          ...makeCol([{ recordId: '2', fields: { n: 2 } }]),
+        ],
+      })
+    ).rejects.toThrow(ArchiveWriteError);
+  });
+
+  it('covers legacy non-NFKC FTS compat, all CSV formula prefixes, numeric NULL rejection, progress tick abort, and DOS date >2107 clamp', async () => {
+    // 1. 全 CSV 数式プレフィックス（=, +, -, @, \t, \r, \n=, \u3000=）を既定で無害化すること
+    const csvRec: StoredRecord = {
+      recordId: '1',
+      revision: '1',
+      createdAt: null,
+      updatedAt: null,
+      creatorId: null,
+      creatorName: null,
+      modifierId: null,
+      modifierName: null,
+      fieldsJson: '{}',
+      fields: {
+        f_eq: '=1+1',
+        f_plus: '+1+1',
+        f_minus: '-1+1',
+        f_at: '@SUM(A1)',
+        f_tab: '\tcmd',
+        f_cr: '\rcmd',
+        f_lf_eq: '\n=1+1',
+        f_fw_eq: '\u3000=1+1',
+      },
+      body: null,
+      sourceRawJson: null,
+      sourceRaw: undefined,
+    };
+    const csvFields = Object.keys(csvRec.fields).map((code) => ({
+      code,
+      label: code,
+      type: 'text' as const,
+    }));
+    const sanitizedCsv = exportRecordsToCsv([csvRec], csvFields, { includeBom: false });
+    expect(sanitizedCsv).toContain("'=1+1");
+    expect(sanitizedCsv).toContain("'+1+1");
+    expect(sanitizedCsv).toContain("'-1+1");
+    expect(sanitizedCsv).toContain("'@SUM(A1)");
+    expect(sanitizedCsv).toContain("'\tcmd");
+    expect(sanitizedCsv).toContain("'\rcmd");
+    expect(sanitizedCsv).toContain("'\n=1+1");
+    expect(sanitizedCsv).toContain("'\u3000=1+1");
+
+    // 2. 旧非NFKC records_fts 検索互換（全角・㈱・カ\u3099ラ）および num_value IS NULL の非数値接頭辞誤一致防止
+    const sqlite3 = await loadSqlite3();
+    const legacyDb = new sqlite3.oo1.DB(':memory:', 'c');
+    let legacyBytes: Uint8Array;
+    try {
+      legacyDb.exec(`
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE records (
+          record_id TEXT PRIMARY KEY, revision TEXT, created_at TEXT, updated_at TEXT,
+          creator_id TEXT, creator_name TEXT, modifier_id TEXT, modifier_name TEXT,
+          fields_json TEXT NOT NULL, source_raw_json TEXT, body_format TEXT, body TEXT
+        );
+        CREATE TABLE field_values (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, record_id TEXT NOT NULL, field_code TEXT NOT NULL,
+          subtable_code TEXT, row_id TEXT, value_type TEXT NOT NULL,
+          text_value TEXT, num_value REAL, date_value TEXT, raw_value_json TEXT
+        );
+        CREATE TABLE attachments (
+          attachment_id TEXT PRIMARY KEY, record_id TEXT NOT NULL, owner_kind TEXT NOT NULL,
+          owner_id TEXT, field_code TEXT, subtable_code TEXT, row_id TEXT, source_file_id TEXT,
+          original_name TEXT NOT NULL, archive_path TEXT, mime_type TEXT, size_bytes INTEGER,
+          sha256 TEXT, status TEXT NOT NULL, error_message TEXT, external_url TEXT
+        );
+        CREATE TABLE record_comments (record_id TEXT, comment_id TEXT);
+        CREATE TABLE record_history (record_id TEXT, event_id TEXT);
+        CREATE VIRTUAL TABLE records_fts USING fts5(record_id UNINDEXED, search_text, tokenize = 'trigram');
+        INSERT INTO records (record_id, fields_json) VALUES ('1', '{"title":"ＡＢＣ㈱ カ\u3099ラ"}');
+        INSERT INTO records_fts (record_id, search_text) VALUES ('1', 'ＡＢＣ㈱ カ\u3099ラ');
+        INSERT INTO field_values (record_id, field_code, value_type, text_value, num_value)
+        VALUES
+          ('1', 'ref_no', 'reference', '123abc', NULL),
+          ('2', 'ref_no', 'reference', '-foo', NULL),
+          ('3', 'ref_no', 'reference', '123.00', NULL);
+      `);
+      legacyBytes = sqlite3.capi.sqlite3_js_db_export(legacyDb);
+    } finally {
+      legacyDb.close();
+    }
+
+    const legacyReader = await CollectionSqliteReader.open(legacyBytes);
+    try {
+      expect(legacyReader.queryRecords({ search: 'ＡＢＣ' }).total).toBe(1);
+      expect(legacyReader.queryRecords({ search: '㈱' }).total).toBe(1);
+      expect(legacyReader.queryRecords({ search: 'カ\u3099ラ' }).total).toBe(1);
+      // num_value IS NULL でも '123abc' や '-foo' を数値 123 / 0 と誤一致させないこと
+      expect(legacyReader.findRecordIdsByFieldValue('ref_no', 123, { numeric: true })).toEqual([
+        '3',
+      ]);
+      expect(legacyReader.findRecordIdsByFieldValue('ref_no', 0, { numeric: true })).toEqual([]);
+    } finally {
+      legacyReader.close();
+    }
+
+    // 3. maxProgressTicks によるクエリ打ち切り（Workers のように時刻が進まない環境でも中断できること）
+    const manyRecords = Array.from({ length: 1_500 }, (_, i) => ({
+      recordId: String(i + 1),
+      fields: { title: `record-${i + 1}-payload` },
+    }));
+    const heavyBuilt = await buildArchiveBundle({
+      archiveId: 'herita-progress-limit',
+      createdAt: '2150-05-01T00:00:00.000Z',
+      generator: { name: 'test', version: '1.1.0' },
+      source: {
+        system: 'generic',
+        sourceSystemId: 'example',
+        origin: 'https://example.invalid',
+        namespace: null,
+        executedBy: { id: 'u1', name: 'Tester' },
+      },
+      collections: [
+        {
+          archiveCollectionId: 'c001',
+          sourceCollectionId: 'col1',
+          name: 'Heavy',
+          accessScope: 'full',
+          includeAttachments: false,
+          normalizedSchema: {
+            formatVersion: ARCHIVE_FORMAT_VERSION,
+            archiveCollectionId: 'c001',
+            sourceSystem: 'generic',
+            sourceSystemId: 'example',
+            sourceCollectionId: 'col1',
+            namespace: null,
+            name: 'Heavy',
+            revision: '1',
+            fields: [{ code: 'title', label: 'Title', type: 'text' }],
+          },
+          records: manyRecords,
+        },
+      ],
+      relations: [],
+    });
+    // 2107年超の createdAt でも ZIP DOS 日付がオーバーフローせず正常に再読込できること
+    const clampedZip = await ZipArchiveSource.fromBytes(heavyBuilt.zipBytes, 'clamped-2150.zip');
+    expect(clampedZip.hasEntry('manifest.json')).toBe(true);
+
+    // 極めて小さい maxProgressTicks で高コストクエリが SQLITE_INTERRUPT で中断されること
+    const strictReader = await CollectionSqliteReader.open(
+      heavyBuilt.entries.get('collections/c001/records.sqlite')!,
+      { maxProgressTicks: 1 }
+    );
+    try {
+      expect(() =>
+        strictReader.queryRecords({
+          search: 'pa',
+          sort: { fieldCode: 'title', fieldType: 'text', direction: 'desc' },
+        })
+      ).toThrow(/interrupted/i);
+    } finally {
+      strictReader.close();
     }
   });
 });

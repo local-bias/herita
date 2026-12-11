@@ -116,6 +116,17 @@ describe('@herita/archive-core/node', () => {
     } finally {
       await dirArchive.closeAsync();
     }
+
+    // 最上位がシンボリックリンクのディレクトリも実体パスへ解決して開けること
+    const dirSymlink = join(dir, 'extracted-symlink');
+    await symlink(extractedRoot, dirSymlink);
+    const symlinkArchive = await openArchiveFromPath(dirSymlink);
+    try {
+      expect(symlinkArchive.source).toBeInstanceOf(NodeDirectoryArchiveSource);
+      expect(symlinkArchive.startupVerification.status).toBe('valid');
+    } finally {
+      await symlinkArchive.closeAsync();
+    }
   });
 
   it('rejects symlinks (root and nested) inside an extracted archive directory', async () => {

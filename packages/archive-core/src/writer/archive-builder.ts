@@ -52,6 +52,14 @@ import { collectZipBytes, type ZipStreamEntry } from '../zip/zip-writer.ts';
 import { generateArchiveReadme } from './readme-generator.ts';
 
 export const DEFAULT_ATTACHMENT_CONCURRENCY = 3;
+export const MAX_ARCHIVE_ENTRY_BYTES = 512 * 1024 * 1024; // 512 MiB（読み取り上限と一致）
+
+export class ArchiveWriteError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ArchiveWriteError';
+  }
+}
 
 export type ArchiveCollectionArtifactInput = {
   /** 保存ファイル名（省略時は `<key>.json` または `<key>.bin`） */
@@ -191,7 +199,7 @@ const allocateAttachmentIds = (
     const valid = assertValidAttachmentId(ref.preassignedAttachmentId);
     const lower = valid.toLowerCase();
     if (usedLower.has(lower)) {
-      throw new Error(
+      throw new ArchiveWriteError(
         `Duplicate preassigned attachmentId "${valid}" (case-insensitive) in collection "${archiveCollectionId}".`
       );
     }
@@ -215,8 +223,62 @@ const allocateAttachmentIds = (
 
 const throwIfIssues = (context: string, issues: readonly string[]): void => {
   if (issues.length > 0) {
-    throw new Error(`Invalid archive input (${context}): ${issues.join(' ')}`);
+    throw new ArchiveWriteError(`Invalid archive input (${context}): ${issues.join(' ')}`);
   }
+};
+
+const MAX_REPORTED_RECORD_VALIDATION_ISSUES = 5;
+
+const findNonFiniteNumberPaths = (
+  value: unknown,
+  path: string,
+  out: string[],
+  maxIssues: number
+): void => {
+  if (out.length >= maxIssues) return;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      out.push(`Non-finite number (${String(value)}) at ${path}.`);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      findNonFiniteNumberPaths(value[i], `${path}[${i}]`, out, maxIssues);
+      if (out.length >= maxIssues) return;
+    }
+    return;
+  }
+  if (value && typeof value === 'object') {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      findNonFiniteNumberPaths(v, `${path}.${k}`, out, maxIssues);
+      if (out.length >= maxIssues) return;
+    }
+  }
+};
+
+const findRecordInputIssues = (records: readonly CanonicalRecordInput[]): string[] => {
+  const issues: string[] = [];
+  const seenIds = new Set<string>();
+  for (let i = 0; i < records.length; i++) {
+    const rec = records[i]!;
+    if (typeof rec.recordId !== 'string' || rec.recordId.trim().length === 0) {
+      issues.push(`Record at index ${i} has an empty recordId.`);
+    } else if (seenIds.has(rec.recordId)) {
+      issues.push(`Duplicate recordId "${rec.recordId}".`);
+    } else {
+      seenIds.add(rec.recordId);
+    }
+    if (issues.length >= MAX_REPORTED_RECORD_VALIDATION_ISSUES) return issues;
+    findNonFiniteNumberPaths(
+      rec.fields,
+      `record["${rec.recordId ?? i}"].fields`,
+      issues,
+      MAX_REPORTED_RECORD_VALIDATION_ISSUES
+    );
+    if (issues.length >= MAX_REPORTED_RECORD_VALIDATION_ISSUES) return issues;
+  }
+  return issues;
 };
 
 const MAX_REPORTED_RECORD_ID_MISMATCHES = 5;
@@ -259,6 +321,7 @@ const assertWritableCollection = (
 ): void => {
   const context = `collection ${collection.archiveCollectionId}`;
   throwIfIssues(context, findSchemaWriteIssues(normalizedSchema));
+  throwIfIssues(context, findRecordInputIssues(collection.records));
   throwIfIssues(context, findRecordIdFieldMismatches(collection.records, normalizedSchema));
 };
 
@@ -279,13 +342,7 @@ const assertWritableViews = (
   throwIfIssues(context, issues);
 };
 
-const resolveTimezone = (): string => {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-  } catch {
-    return 'UTC';
-  }
-};
+const DEFAULT_ARCHIVE_TIMEZONE = 'UTC';
 
 const attachIdsToFileList = (value: unknown, queue: string[] | undefined): CanonicalFieldValue => {
   if (!Array.isArray(value) || !queue || queue.length === 0) {
@@ -493,9 +550,14 @@ export const buildArchiveBundle = async (
     recordChecksum = true
   ): Promise<void> => {
     const safePath = assertSafeArchivePath(archivePath);
+    if (bytes.byteLength > MAX_ARCHIVE_ENTRY_BYTES) {
+      throw new ArchiveWriteError(
+        `Archive entry "${safePath}" (${bytes.byteLength} bytes) exceeds max single entry limit (${MAX_ARCHIVE_ENTRY_BYTES} bytes).`
+      );
+    }
     const lowerPath = safePath.normalize('NFC').toLowerCase();
     if (entriesMap.has(safePath) || lowerEntryPaths.has(lowerPath)) {
-      throw new Error(`Duplicate archive entry path: ${safePath}`);
+      throw new ArchiveWriteError(`Duplicate archive entry path: ${safePath}`);
     }
     entriesMap.set(safePath, bytes);
     lowerEntryPaths.add(lowerPath);
@@ -513,8 +575,21 @@ export const buildArchiveBundle = async (
     });
   };
 
+  const seenCollectionIds = new Set<string>();
   for (const collection of params.collections) {
-    assertSafeArchiveSegment(collection.archiveCollectionId);
+    try {
+      assertSafeArchiveSegment(collection.archiveCollectionId);
+    } catch (error) {
+      throw new ArchiveWriteError(
+        `Invalid archiveCollectionId "${collection.archiveCollectionId}": ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+    if (seenCollectionIds.has(collection.archiveCollectionId)) {
+      throw new ArchiveWriteError(
+        `Duplicate archiveCollectionId: ${collection.archiveCollectionId}`
+      );
+    }
+    seenCollectionIds.add(collection.archiveCollectionId);
     const colStartedAt = collection.startedAt ?? params.createdAt ?? new Date().toISOString();
     const paths = getArchiveCollectionFilePaths(collection.archiveCollectionId);
     const colWarnings: string[] = [];
@@ -601,9 +676,17 @@ export const buildArchiveBundle = async (
             throw new Error('downloadAttachment handler is not provided');
           }
           const bytes = await collection.downloadAttachment(ref);
+          if (bytes.byteLength > MAX_ARCHIVE_ENTRY_BYTES) {
+            throw new ArchiveWriteError(
+              `Archive entry "${archivePath}" exceeds maximum allowed size (${bytes.byteLength} > ${MAX_ARCHIVE_ENTRY_BYTES} bytes).`
+            );
+          }
           const sha256 = await sha256Hex(bytes);
           downloaded = { bytes, sha256 };
         } catch (error) {
+          if (error instanceof ArchiveWriteError) {
+            throw error;
+          }
           attachmentFailedCount++;
           const errMsg = error instanceof Error ? error.message : String(error);
           errors.push({
@@ -685,7 +768,7 @@ export const buildArchiveBundle = async (
     if (collection.layout !== undefined) {
       const parsedLayout = NormalizedLayoutFileSchema.parse(collection.layout);
       if (parsedLayout.sections.length !== collection.layout.sections.length) {
-        throw new Error(
+        throw new ArchiveWriteError(
           `Invalid archive input (collection ${collection.archiveCollectionId}): layout contains unknown section kinds.`
         );
       }
@@ -701,7 +784,7 @@ export const buildArchiveBundle = async (
     if (collection.artifacts) {
       for (const [key, artifact] of Object.entries(collection.artifacts)) {
         if (Object.hasOwn(artifactsMap, key)) {
-          throw new Error(
+          throw new ArchiveWriteError(
             `Duplicate collection artifact key "${key}" for collection "${collection.archiveCollectionId}".`
           );
         }
@@ -776,7 +859,7 @@ export const buildArchiveBundle = async (
     createdAt,
     startedAt,
     finishedAt,
-    timezone: params.timezone ?? resolveTimezone(),
+    timezone: params.timezone ?? DEFAULT_ARCHIVE_TIMEZONE,
     ...(params.locale ? { locale: params.locale } : {}),
     source: params.source,
     rootArchiveCollectionId: params.rootArchiveCollectionId ?? null,
