@@ -10,6 +10,15 @@
 
 ---
 
+## kintone のデータを herita 形式で残す
+
+kintone アプリのレコード・添付ファイル・コメント・アプリ間のつながりは、無料の **データアーカイブプラグイン**（MIT）で herita 形式の ZIP として書き出せます。kintone を止めたあとも、書き出した ZIP をブラウザで検索・閲覧できます。
+
+1. **kintone で書き出す**：[データアーカイブプラグイン](https://ribbit.konomi.app/kintone-plugin/data-archive/)をアプリに入れ、ZIP を書き出します（ソースコード：[local-bias/ribbit-kintone-plugins](https://github.com/local-bias/ribbit-kintone-plugins/tree/HEAD/apps/data-archive)）。
+2. **開く**：書き出した ZIP を [herita.dev](https://herita.dev) か単一 HTML オフライン版（`herita-viewer.html`）で開きます。業務データは外部に送信されません。
+
+---
+
 ## 特長と設計原則
 
 - **外部送信ゼロ・完全ローカル処理**：アーカイブの読み込み・検証・検索・閲覧・CSV/JSON 再出力はすべてローカル（ブラウザまたは Node.js）で完結し、業務データを外部サーバーへ送信しません。外部 CDN・Web フォント・解析タグも使用しません。
