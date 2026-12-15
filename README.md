@@ -17,8 +17,6 @@ kintone アプリのレコード・添付ファイル・コメント・アプリ
 1. **kintone で書き出す**：[データアーカイブプラグイン](https://ribbit.konomi.app/kintone-plugin/data-archive/)をアプリに入れ、ZIP を書き出します（ソースコード：[local-bias/ribbit-kintone-plugins](https://github.com/local-bias/ribbit-kintone-plugins/tree/HEAD/apps/data-archive)）。
 2. **開く**：書き出した ZIP を [herita.dev](https://herita.dev) か単一 HTML オフライン版（`herita-viewer.html`）で開きます。業務データは外部に送信されません。
 
-Notion のデータベースは CLI エクスポーター（β）で同じ形式に書き出せます。
-
 ---
 
 ## 特長と設計原則
